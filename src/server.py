@@ -87,6 +87,8 @@ class MixedQueryRequest(BaseModel):
     text: Optional[str] = ""
     ocr_text: str = ""
     asr_text: str = ""
+    auto_ocr: bool = False
+    auto_asr: bool = False
 
 
 class DoubleImageQueryRequest(BaseModel):
@@ -582,6 +584,62 @@ class SearchService:
         return self.format_results(candidates, limit=len(candidates))
 
 
+def format_support_query(queries: List[str]) -> str:
+    """Combine active event queries so SLM support extraction sees all temporal events."""
+    clean = [q.strip() for q in queries if q and q.strip()]
+    if len(clean) <= 1:
+        return clean[0] if clean else ""
+    return "\n".join(f"Event {i + 1}: {q}" for i, q in enumerate(clean))
+
+
+def resolve_support_inputs(
+    service: "SearchService",
+    anchor_query: str,
+    ocr_text: str,
+    asr_text: str,
+    auto_ocr: bool,
+    auto_asr: bool,
+) -> Dict[str, Any]:
+    """Keep manual OCR/ASR inputs authoritative; invoke SLM only for ticked empty fields."""
+    manual_ocr = ocr_text.strip()
+    manual_asr = asr_text.strip()
+    need_slm_ocr = bool(auto_ocr) and not manual_ocr
+    need_slm_asr = bool(auto_asr) and not manual_asr
+
+    slm_ocr: List[str] = []
+    slm_asr: List[str] = []
+    if (need_slm_ocr or need_slm_asr) and anchor_query.strip() and service.expander is not None:
+        suggested = service.expander.suggest_support_keywords(
+            anchor_query, need_ocr=need_slm_ocr, need_asr=need_slm_asr
+        )
+        slm_ocr = list(suggested.get("ocr") or [])
+        slm_asr = list(suggested.get("asr") or [])
+
+    effective_ocr = manual_ocr or ", ".join(slm_ocr)
+    effective_asr = manual_asr or ", ".join(slm_asr)
+    return {
+        "effective_ocr": effective_ocr,
+        "effective_asr": effective_asr,
+        "slm_ocr": slm_ocr,
+        "slm_asr": slm_asr,
+        "ocr_mode": "manual" if manual_ocr else ("slm" if need_slm_ocr else "off"),
+        "asr_mode": "manual" if manual_asr else ("slm" if need_slm_asr else "off"),
+    }
+
+
+def apply_asr_with_mode(
+    service: "SearchService",
+    results: List[Dict[str, Any]],
+    effective_asr: str,
+    asr_mode: str,
+) -> Tuple[List[Dict[str, Any]], str, str]:
+    """Avoid surfacing red error alerts when SLM-guessed ASR merely misses dialogue."""
+    results, asr_message = service.asr_search.boost(results, effective_asr)
+    if asr_mode == "slm" and asr_message == "Không có frame ứng viên khớp ASR; giữ nguyên thứ hạng.":
+        return results, "", asr_message
+    return results, asr_message, ""
+
+
 # ==============================================================================
 # FastAPI Application Factory
 # ==============================================================================
@@ -682,8 +740,14 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
             asr_text = data.get('asr_text', '')
             if not isinstance(asr_text, str):
                 raise HTTPException(status_code=422, detail='asr_text must be a string')
-            results = service.process_multi_event_query(queries, ocr_text=ocr_text)
-            results, asr_warning = service.asr_search.boost(results, asr_text)
+            auto_ocr = bool(data.get("auto_ocr", False))
+            auto_asr = bool(data.get("auto_asr", False))
+
+            support = resolve_support_inputs(service, format_support_query(queries), ocr_text, asr_text, auto_ocr, auto_asr)
+            results = service.process_multi_event_query(queries, ocr_text=support["effective_ocr"])
+            results, asr_warning, asr_notice = apply_asr_with_mode(
+                service, results, support["effective_asr"], support["asr_mode"]
+            )
 
             # Optional VLM Reranking on Top-K if requested
             if (data.get("vlm_rerank", False) or getattr(config, "ENABLE_VLM_RERANK", False)) and service.vlm_reranker is not None:
@@ -712,6 +776,11 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
                 "expanded": expanded_info,
                 "query_preparation": preparations,
                 "asr_warning": asr_warning,
+                "asr_notice": asr_notice,
+                "slm_ocr": support["slm_ocr"],
+                "slm_asr": support["slm_asr"],
+                "ocr_mode": support["ocr_mode"],
+                "asr_mode": support["asr_mode"],
                 "total_results": len(results)
             }
         except (HTTPException, QueryPreparationError):
@@ -788,10 +857,24 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
     @app.post("/mixed_query")
     async def mixed_query_endpoint(req: MixedQueryRequest):
         try:
-            results = service.mixed_search(req.image, req.text, ocr_text=req.ocr_text)
-            results, asr_warning = service.asr_search.boost(results, req.asr_text)
+            support = resolve_support_inputs(
+                service, req.text or "", req.ocr_text, req.asr_text, req.auto_ocr, req.auto_asr
+            )
+            results = service.mixed_search(req.image, req.text, ocr_text=support["effective_ocr"])
+            results, asr_warning, asr_notice = apply_asr_with_mode(
+                service, results, support["effective_asr"], support["asr_mode"]
+            )
             service.last_results = results
-            return {"kq": results, "total_results": len(results), "asr_warning": asr_warning}
+            return {
+                "kq": results,
+                "total_results": len(results),
+                "asr_warning": asr_warning,
+                "asr_notice": asr_notice,
+                "slm_ocr": support["slm_ocr"],
+                "slm_asr": support["slm_asr"],
+                "ocr_mode": support["ocr_mode"],
+                "asr_mode": support["asr_mode"],
+            }
         except Exception as e:
             logger.error(f"Error in /mixed_query: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))

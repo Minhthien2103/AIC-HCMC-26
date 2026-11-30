@@ -457,14 +457,53 @@ input[type="number"] {
     min-width: 0;
 }
 
-.search-support-field input {
+.search-support-field input[type="text"] {
     box-sizing: border-box;
+    flex: 1 1 auto;
+    min-width: 0;
     width: 100%;
     padding: 10px;
     background: #1e293b;
     color: #f8fafc;
     border: 1px solid #475569;
     border-radius: 6px;
+}
+
+.support-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.support-slm-toggle {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 9px 10px;
+    background: #1e293b;
+    color: #cbd5e1;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+
+.support-slm-toggle input[type="checkbox"] {
+    width: auto;
+    margin: 0;
+    padding: 0;
+    accent-color: #38bdf8;
+    cursor: pointer;
+}
+
+.support-slm-toggle:has(input:checked) {
+    border-color: #38bdf8;
+    color: #7dd3fc;
+    background: #0f172a;
 }
 
 .search-support-field small {

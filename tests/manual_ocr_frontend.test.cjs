@@ -50,3 +50,80 @@ test('manual OCR is sent literally, included in cache identity, and cleared for 
   assert.equal(requests[3].asr_text, 'múa lân, lễ hội');
   assert.equal(requests[3].ocr_text, 'HTV7');
 });
+
+test('SLM support checkboxes persist, separate cache keys, bypass cache on autoAsr, and send on mixed_query', async () => {
+  const requests = [];
+  const docListeners = {};
+  const storageMap = new Map([['autoOcrSlm', 'true']]);
+  const makeCheck = () => ({ checked: false, listeners: {}, addEventListener(e, h) { this.listeners[e] = h; } });
+  const ocrCheck = makeCheck();
+  const asrCheck = makeCheck();
+  const textarea = { value: 'gian hàng HTV7', addEventListener() {} };
+  let isImageMode = false;
+  const imageArea = {
+    get style() { return { display: isImageMode ? 'block' : 'none' }; },
+    querySelector: sel => sel === 'img' ? { src: 'data:image/png;base64,QUJD' } : null,
+  };
+  const scene1 = {
+    querySelector: sel => sel === '.image-drop-area' ? imageArea : { value: 'gian hàng HTV7' },
+  };
+  const context = vm.createContext({
+    document: {
+      addEventListener(e, h) { docListeners[e] = h; },
+      getElementById: id => ({
+        'ocr-auto-slm': ocrCheck,
+        'asr-auto-slm': asrCheck,
+        'search-scene-1': scene1,
+      }[id] || { value: '', addEventListener() {} }),
+      querySelectorAll: () => [textarea],
+    },
+    localStorage: {
+      getItem: k => storageMap.has(k) ? storageMap.get(k) : null,
+      setItem: (k, v) => storageMap.set(k, v),
+    },
+    window: {}, console, AbortController, performance,
+    debounce: fn => fn,
+    toggleLoadingIndicator() {}, updateUIWithSearchResults() {},
+    searchCache: new Map(), currentAbortController: null,
+    fetch: async (url, options) => {
+      requests.push({ url, body: JSON.parse(options.body) });
+      return { ok: true, json: async () => ({ kq: [{ id: requests.length }] }) };
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../baseline/retrievalBaseline/frontend/src/scripts/query_backend.js'), 'utf8'), context);
+  docListeners.DOMContentLoaded();
+  assert.equal(ocrCheck.checked, true);
+  assert.equal(asrCheck.checked, false);
+
+  const search = async () => {
+    await vm.runInContext('performSearchFromInputs()', context);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  await search();
+  assert.equal(requests.at(-1).body.auto_ocr, true);
+  assert.equal(requests.at(-1).body.auto_asr, false);
+  await search();
+  assert.equal(requests.length, 1);
+
+  ocrCheck.checked = false;
+  ocrCheck.listeners.change();
+  assert.equal(storageMap.get('autoOcrSlm'), 'false');
+  await search();
+  assert.equal(requests.length, 2);
+  assert.equal(requests.at(-1).body.auto_ocr, false);
+
+  asrCheck.checked = true;
+  asrCheck.listeners.change();
+  assert.equal(storageMap.get('autoAsrSlm'), 'true');
+  await search();
+  await search();
+  assert.equal(requests.length, 4);
+  assert.equal(requests[2].body.auto_asr, true);
+
+  isImageMode = true;
+  await search();
+  assert.match(requests.at(-1).url, /\/mixed_query$/);
+  assert.equal(requests.at(-1).body.auto_ocr, false);
+  assert.equal(requests.at(-1).body.auto_asr, true);
+});

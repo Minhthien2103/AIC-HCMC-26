@@ -13,6 +13,7 @@ class RetrievalEngine:
         self.metadata_path = metadata_path
         self.index = None
         self.meta_df = None
+        self._video_row_index: dict[str, np.ndarray] | None = None
 
         self._load_engine()
 
@@ -85,18 +86,34 @@ class RetrievalEngine:
         return ranked[0] if ranked else []
 
 
+    def _video_faiss_indices(self, video_id: str) -> np.ndarray | None:
+        if self.meta_df is None:
+            return None
+        row_index = getattr(self, "_video_row_index", None)
+        if row_index is None:
+            grouped: dict[str, list[int]] = {}
+            for faiss_idx, vid in enumerate(self.meta_df["video_id"].to_list()):
+                grouped.setdefault(vid, []).append(faiss_idx)
+            row_index = {
+                vid: np.asarray(indices, dtype=np.int64) for vid, indices in grouped.items()
+            }
+            self._video_row_index = row_index
+        return row_index.get(video_id)
+
     def search_in_video_batch(self, query_vectors: np.ndarray, video_id: str, top_k: int = 5) -> list[list[dict]]:
         """Search one video's vectors once for many query variants."""
         if self.index is None or self.meta_df is None:
             return []
 
-        vid_meta = self.meta_df.filter(pl.col("video_id") == video_id)
-        if vid_meta.height == 0:
+        faiss_indices = self._video_faiss_indices(video_id)
+        if faiss_indices is None or len(faiss_indices) == 0:
             print(f"Video {video_id} doesn't has metadata")
             return []
 
-        faiss_indices = vid_meta["faiss_idx"].to_list()
-        vid_vectors = np.array([self.index.reconstruct(i) for i in faiss_indices])
+        if hasattr(self.index, "reconstruct_batch"):
+            vid_vectors = np.asarray(self.index.reconstruct_batch(faiss_indices), dtype="float32")
+        else:
+            vid_vectors = np.array([self.index.reconstruct(int(i)) for i in faiss_indices], dtype="float32")
 
         vectors = np.asarray(query_vectors, dtype="float32")
         if vectors.ndim == 1:
@@ -104,17 +121,15 @@ class RetrievalEngine:
         if vectors.ndim != 2 or vectors.shape[1] != self.index.d:
             shape = vectors.shape[1] if vectors.ndim == 2 else vectors.shape
             raise ValueError(f"Query dimension {shape} != index dimension {self.index.d}")
-        top_k = max(0, min(int(top_k), vid_meta.height))
+        top_k = max(0, min(int(top_k), len(faiss_indices)))
         if top_k == 0:
             return [[] for _ in range(vectors.shape[0])]
         scores = np.dot(vectors, vid_vectors.T)
         output: list[list[dict]] = []
         for row_scores in scores:
             top_indices = np.argsort(row_scores)[::-1][:top_k]
-            ranked: list[dict] = []
-            for index in top_indices:
-                row = vid_meta.row(int(index), named=True)
+            selected_rows = self.meta_df[faiss_indices[top_indices].tolist()].to_dicts()
+            for row, index in zip(selected_rows, top_indices):
                 row["score"] = float(row_scores[index])
-                ranked.append(row)
-            output.append(ranked)
+            output.append(selected_rows)
         return output

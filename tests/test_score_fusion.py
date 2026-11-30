@@ -2,6 +2,7 @@ import ast
 from contextlib import closing
 from src.online_pipeline.image_prefetch import prefetch_images
 import logging
+import numpy as np
 from pathlib import Path
 from types import SimpleNamespace
 import time
@@ -215,6 +216,147 @@ class RerankTests(unittest.TestCase):
         serial = reranker.rerank_candidates(candidates, 'query', top_n=2,
                                            diversity_index=index, image_workers=1)
         self.assertEqual(diverse, serial)
+
+    def test_resolve_support_inputs_and_apply_asr_with_mode(self):
+        source = Path(__file__).resolve().parents[1] / 'src/server.py'
+        tree = ast.parse(source.read_text(encoding='utf-8'))
+        funcs = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in {'format_support_query', 'resolve_support_inputs', 'apply_asr_with_mode'}
+        ]
+        scope = dict(Dict=dict, List=list, Tuple=tuple, Any=object)
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), str(source), 'exec'), scope)
+        format_support_query = scope['format_support_query']
+        resolve_support_inputs = scope['resolve_support_inputs']
+        apply_asr_with_mode = scope['apply_asr_with_mode']
+
+        self.assertEqual(format_support_query(['  ', '']), '')
+        self.assertEqual(format_support_query(['Cậu bé']), 'Cậu bé')
+        self.assertEqual(
+            format_support_query(['Cậu bé mặc đồ dân tộc màu đỏ', '', 'Cậu bé đó đang nói về dân tộc']),
+            'Event 1: Cậu bé mặc đồ dân tộc màu đỏ\nEvent 2: Cậu bé đó đang nói về dân tộc',
+        )
+
+        calls = []
+
+        class Expander:
+            def suggest_support_keywords(self, query, need_ocr=False, need_asr=False):
+                calls.append((query, need_ocr, need_asr))
+                return {
+                    'ocr': ['HTV7'] if need_ocr else [],
+                    'asr': ['gian hàng', 'lễ hội'] if need_asr else [],
+                }
+
+        class AsrSearch:
+            def __init__(self, msg):
+                self.msg = msg
+
+            def boost(self, results, text):
+                return results, self.msg
+
+        service = SimpleNamespace(expander=Expander(), asr_search=AsrSearch('Không có frame ứng viên khớp ASR; giữ nguyên thứ hạng.'))
+
+        manual = resolve_support_inputs(service, 'gian hàng HTV7', ' HTV7 ', ' múa lân ', auto_ocr=True, auto_asr=True)
+        self.assertEqual(calls, [])
+        self.assertEqual(manual['ocr_mode'], 'manual')
+        self.assertEqual(manual['asr_mode'], 'manual')
+        self.assertEqual(manual['effective_ocr'], 'HTV7')
+        self.assertEqual(manual['effective_asr'], 'múa lân')
+
+        both = resolve_support_inputs(service, 'gian hàng HTV7', '', '', auto_ocr=True, auto_asr=True)
+        self.assertEqual(calls, [('gian hàng HTV7', True, True)])
+        self.assertEqual(both['ocr_mode'], 'slm')
+        self.assertEqual(both['asr_mode'], 'slm')
+        self.assertEqual(both['effective_ocr'], 'HTV7')
+        self.assertEqual(both['effective_asr'], 'gian hàng, lễ hội')
+
+        asr_only = resolve_support_inputs(service, 'gian hàng HTV7', 'HTV7', '', auto_ocr=True, auto_asr=True)
+        self.assertEqual(calls[-1], ('gian hàng HTV7', False, True))
+        self.assertEqual(asr_only['ocr_mode'], 'manual')
+        self.assertEqual(asr_only['asr_mode'], 'slm')
+
+        rows = [dict(id=1)]
+        self.assertEqual(
+            apply_asr_with_mode(service, rows, 'gian hàng', 'slm'),
+            (rows, '', 'Không có frame ứng viên khớp ASR; giữ nguyên thứ hạng.'),
+        )
+        self.assertEqual(
+            apply_asr_with_mode(service, rows, 'gian hàng', 'manual'),
+            (rows, 'Không có frame ứng viên khớp ASR; giữ nguyên thứ hạng.', ''),
+        )
+        missing_service = SimpleNamespace(asr_search=AsrSearch('Chưa có transcript ASR'))
+        self.assertEqual(
+            apply_asr_with_mode(missing_service, rows, 'gian hàng', 'slm'),
+            (rows, 'Chưa có transcript ASR', ''),
+        )
+
+    def test_retrieval_engine_search_in_video_batch_caches_index_and_uses_reconstruct_batch(self):
+        source = Path(__file__).resolve().parents[1] / 'src/online_pipeline/retrieval.py'
+        node = next(n for n in ast.parse(source.read_text(encoding='utf-8')).body
+                    if isinstance(n, ast.ClassDef) and n.name == 'RetrievalEngine')
+        scope = dict(np=np, pl=object(), faiss=object(), Path=Path, os=__import__('os'), config=object())
+        exec(compile('from __future__ import annotations\n' + ast.unparse(node), str(source), 'exec'), scope)
+
+        class VideoCol:
+            def __init__(self, values, counter):
+                self.values = values
+                self.counter = counter
+
+            def to_list(self):
+                self.counter[0] += 1
+                return list(self.values)
+
+        class SliceFrame:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def to_dicts(self):
+                return [dict(r) for r in self.rows]
+
+        class FakeMeta:
+            def __init__(self, rows):
+                self.rows = rows
+                self.col_reads = [0]
+
+            def __getitem__(self, key):
+                if key == 'video_id':
+                    return VideoCol([r['video_id'] for r in self.rows], self.col_reads)
+                return SliceFrame([self.rows[i] for i in key])
+
+        class FakeIndex:
+            d = 2
+
+            def __init__(self, vectors):
+                self.vectors = vectors
+                self.batch_calls = []
+
+            def reconstruct_batch(self, indices):
+                idx_list = [int(i) for i in indices]
+                self.batch_calls.append(idx_list)
+                return self.vectors[idx_list]
+
+            def reconstruct(self, idx):
+                raise AssertionError('reconstruct_batch should be used instead of scalar reconstruct')
+
+        engine = scope['RetrievalEngine'].__new__(scope['RetrievalEngine'])
+        engine.meta_df = FakeMeta([
+            {'video_id': 'V1', 'frame_id': 10},
+            {'video_id': 'V2', 'frame_id': 20},
+            {'video_id': 'V1', 'frame_id': 30},
+        ])
+        engine.index = FakeIndex(np.array([[1.0, 0.0], [0.0, 1.0], [0.6, 0.8]], dtype='float32'))
+
+        queries = np.array([[1.0, 0.0], [0.0, 1.0]], dtype='float32')
+        first = engine.search_in_video_batch(queries, 'V1', top_k=2)
+        second = engine.search_in_video_batch(queries, 'V1', top_k=2)
+
+        self.assertEqual(engine.meta_df.col_reads[0], 1)
+        self.assertEqual(engine.index.batch_calls, [[0, 2], [0, 2]])
+        self.assertEqual([r['frame_id'] for r in first[0]], [10, 30])
+        self.assertAlmostEqual(first[0][0]['score'], 1.0, places=5)
+        self.assertEqual([r['frame_id'] for r in first[1]], [30, 10])
+        self.assertAlmostEqual(first[1][0]['score'], 0.8, places=5)
+        self.assertEqual(first, second)
 
 
 if __name__ == '__main__':

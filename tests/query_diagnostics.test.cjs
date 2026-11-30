@@ -94,3 +94,21 @@ test('late response cannot replace a newer cached result and its query explanati
   assert.equal(f.updates.at(-1)[0].id,1);
   assert.match(f.get('query-diagnostics-text').textContent,/Cyclist number 71/);
 });
+
+test('SLM support hints and quiet ASR miss display in diagnostics without triggering query-error', () => {
+  const f = fixture();
+  f.run(`showQueryPreparation({
+    query_preparation: [{source: 'local_llm', english: ['A booth with banner'], chunks: ['A booth with banner'], token_counts: [4], token_limit: 64, warnings: []}],
+    ocr_mode: 'slm',
+    slm_ocr: ['HTV7'],
+    asr_mode: 'slm',
+    slm_asr: ['múa lân'],
+    asr_notice: 'Không có frame ứng viên khớp ASR; giữ nguyên thứ hạng.',
+  })`);
+  assert.equal(f.get('query-error').hidden, true);
+  assert.equal(f.get('query-diagnostics').hidden, false);
+  const diag = f.get('query-diagnostics-text').textContent;
+  assert.match(diag, /OCR \(SLM\): HTV7/);
+  assert.match(diag, /ASR \(SLM\): múa lân/);
+  assert.match(diag, /ASR: Không có frame ứng viên khớp ASR; giữ nguyên thứ hạng\./);
+});

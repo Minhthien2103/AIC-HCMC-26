@@ -2,7 +2,8 @@ import logging
 from typing import List
 import torch
 from src.online_pipeline.query_translation import (translation_messages, parse_translation,
-                                                    expansion_messages, parse_expansions)
+                                                    expansion_messages, parse_expansions,
+                                                    support_messages, parse_support_keywords)
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,7 @@ class QueryExpander:
         self.tokenizer = None
         self.model = None
         self.cache = {}
+        self.support_cache = {}
         self.load_in_4bit = load_in_4bit and (self.device == "cuda")
 
         self._load_model()
@@ -112,3 +114,27 @@ class QueryExpander:
         self.cache[clean_q] = results
         logger.info("[Query Expansion] %r -> %s", clean_q, results)
         return results
+
+    def suggest_support_keywords(self, query: str, need_ocr: bool = False, need_asr: bool = False) -> dict[str, List[str]]:
+        """Suggest optional OCR and/or Vietnamese ASR keywords without touching the visual expansion prompt."""
+        clean_q = query.strip()
+        if not clean_q or (not need_ocr and not need_asr) or self.model is None or self.tokenizer is None:
+            return {"ocr": [], "asr": []}
+        cache = getattr(self, "support_cache", None)
+        if cache is None:
+            cache = self.support_cache = {}
+        cache_key = (clean_q, bool(need_ocr), bool(need_asr))
+        if cache_key in cache:
+            return cache[cache_key]
+        try:
+            max_tokens = 128 if (need_ocr and need_asr) else 96
+            raw = self._generate(support_messages(clean_q, need_ocr=need_ocr, need_asr=need_asr), max_new_tokens=max_tokens)
+            parsed = parse_support_keywords(raw, need_ocr=need_ocr, need_asr=need_asr)
+            if len(cache) >= 256:
+                cache.pop(next(iter(cache)))
+            cache[cache_key] = parsed
+            logger.info("[Support Keywords] %r -> %s", clean_q, parsed)
+            return parsed
+        except Exception as exc:
+            logger.warning("Support keyword extraction failed: %s", exc)
+            return {"ocr": [], "asr": []}
