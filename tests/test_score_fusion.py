@@ -90,6 +90,69 @@ class FusionTests(unittest.TestCase):
         self.assertEqual(texts, ['A bicycle racer'])
         self.assertEqual(vectors, [[1, 0]])
 
+    def test_image_blending_keeps_every_chunk_of_a_long_primary_query(self):
+        service = namespace['SearchService'].__new__(namespace['SearchService'])
+        service.expander = SimpleNamespace(expand=lambda q: ['red car. blue boat.', 'paraphrase'])
+        table = {'red car.': [1.0, 0.0, 0.0], 'blue boat.': [0.0, 1.0, 0.0], 'paraphrase': [0.0, 0.0, 1.0]}
+        service.encoder = SimpleNamespace(
+            encode_text_batch=lambda texts: np.array([table[t] for t in texts], dtype=np.float32),
+            text_context_length=2, text_token_count=lambda text: len(text.split()))
+        vectors, _ = service.encode_and_expand_query('long query')
+        np.testing.assert_allclose(vectors, [[2 ** -0.5, 2 ** -0.5, 0.0]], rtol=1e-5)
+
+    def test_failed_translation_is_retried_but_success_is_cached(self):
+        # The expander hands back the untranslated query when every translator fails.
+        for expander_fails in (lambda q: [q], None):
+            with self.subTest(expander=expander_fails is not None):
+                service = namespace['SearchService'].__new__(namespace['SearchService'])
+                answers = ['cậu bé', 'a boy', 'unused']
+                translate = lambda q: answers.pop(0)
+                service.expander = SimpleNamespace(
+                    expand=lambda q: [translate(q)]) if expander_fails else None
+                service.encoder = SimpleNamespace(encode_text_batch=lambda texts: list(texts),
+                                                  text_context_length=64, text_token_count=lambda text: 1)
+                with patch('src.online_pipeline.query_preparation.translate_vi_to_en', side_effect=translate):
+                    seen = [service.encode_query_variants('cậu bé')[1] for _ in range(3)]
+                self.assertEqual(seen, [['cậu bé'], ['a boy'], ['a boy']])
+
+    def event_service(self, events):
+        service = namespace['SearchService'].__new__(namespace['SearchService'])
+        service.retrieve_text = lambda q, top_k=1000: events[q]
+        service.format_results = lambda rows, limit: rows[:limit]
+        service.retriever = SimpleNamespace()
+        return service
+
+    @staticmethod
+    def at(video, fps, seconds):
+        return dict(video_id=video, pts_time=float(seconds), frame_id=int(seconds * fps),
+                    score=0.8, score_space='unit')
+
+    def test_event_gaps_are_measured_in_seconds_not_frames(self):
+        for names, limit in ((['a', 'b'], 50), (['a', 'b', 'c'], 60)):
+            with self.subTest(events=len(names)):
+                scores = {}
+                for gap in (20, limit + 5):
+                    events = {name: [self.at(f'V{fps}', fps, i * gap) for fps in (25, 30)]
+                              for i, name in enumerate(names)}
+                    result = self.event_service(events).process_multi_event_query(names)
+                    scores[gap] = {r['video_id']: r['score'] for r in result}
+                self.assertAlmostEqual(scores[20]['V25'], scores[20]['V30'])
+                # Too far apart in seconds: no support from later events, at either frame rate.
+                alone = 0.8 / 2 if len(names) == 2 else 0.8 / 3 / 3
+                for video in ('V25', 'V30'):
+                    self.assertAlmostEqual(scores[limit + 5][video], alone)
+                    self.assertGreater(scores[20][video], alone)
+
+    def test_in_video_rescue_triggers_on_seconds_not_frames(self):
+        service = self.event_service({'a': [self.at('V', 25, 0)], 'b': [self.at('V', 25, 55)]})
+        searched = []
+        service.encode_query_variants = lambda q: ('vectors', ['b'])
+        service.query_preparations = {'b': {'weights': [1.0]}}
+        service.retriever = SimpleNamespace(
+            search_in_video_batch=lambda vectors, video_id, top_k: searched.append(video_id) or [[]])
+        service.process_temporal_query('a', 'b')
+        self.assertEqual(searched, ['V'])
+
     def test_temporal_neighborhood_boost_promotes_clustered_scene_over_outlier(self):
         candidates = [
             dict(video_id='V_OUTLIER', keyframe_name='010', pts_time=10.0, score=0.50, score_space='unit'),

@@ -228,6 +228,8 @@ class SearchService:
             }
             if "ocr_match" in cand:
                 entity_payload["ocr_match"] = cand["ocr_match"]
+            if "asr_match" in cand:
+                entity_payload["asr_match"] = cand["asr_match"]
             if "vlm_score" in cand:
                 entity_payload["vlm_score"] = cand["vlm_score"]
             if "vlm_verified" in cand:
@@ -257,7 +259,9 @@ class SearchService:
 
         if not hasattr(self, "query_preparations"):
             self.query_preparations = {}
-        if clean_q not in self.query_preparations:
+        cached = self.query_preparations.get(clean_q)
+        # "original" means translation failed (or changed nothing), so try again.
+        if cached is None or cached["source"] == "original":
             plan = prepare_english(clean_q, self.expander)
             plan = prepare_chunks(plan, self.encoder, config.EXPANSION_WEIGHTS)
             if len(self.query_preparations) >= 256:
@@ -269,9 +273,14 @@ class SearchService:
         return self.encoder.encode_text_batch(plan["chunks"]), plan["chunks"]
 
     def encode_and_expand_query(self, query: str) -> Tuple[np.ndarray, List[str]]:
-        """Compatibility for image blending: use only the faithful primary vector."""
+        """One vector for image blending: the faithful primary query, without paraphrases."""
         vecs, variations = self.encode_query_variants(query)
-        return vecs[:1], variations
+        count = self.query_preparations[query.strip()]["primary_chunks"]
+        if count <= 1:
+            return vecs[:1], variations
+        # A long primary query was split to fit the encoder; average all of its parts.
+        merged = vecs[:count].mean(axis=0, keepdims=True)
+        return merged / (np.linalg.norm(merged) + 1e-8), variations
 
     def retrieve_text(self, query: str, top_k: int = 1000) -> List[Dict[str, Any]]:
         vecs, variations = self.encode_query_variants(query)
@@ -281,6 +290,11 @@ class SearchService:
         return weighted_rrf(rankings, self.query_preparations[query.strip()]["weights"],
                             config.RRF_RANK_CONSTANT)[:top_k]
 
+    @staticmethod
+    def _manual_ocr_keywords(ocr_text: str) -> List[str]:
+        # Commas separate alternatives; keep phrases intact and ignore empty/duplicate entries.
+        return list(dict.fromkeys(part.strip().casefold() for part in ocr_text.split(",") if part.strip()))
+
     def apply_ocr_boost(self, candidates: List[Dict[str, Any]], query: str, ocr_text: str = "") -> List[Dict[str, Any]]:
         """Boost candidate scores if deterministic OCR entities match."""
         if not getattr(config, "ENABLE_OCR_SEARCH", True) or self.text_search is None:
@@ -288,10 +302,7 @@ class SearchService:
 
         manual_text = ocr_text.strip()
         if manual_text:
-            # Commas separate alternatives; keep phrases intact and ignore empty/duplicate entries.
-            ocr_kws = list(dict.fromkeys(
-                part.strip().casefold() for part in manual_text.split(",") if part.strip()
-            ))
+            ocr_kws = self._manual_ocr_keywords(manual_text)
         elif getattr(config, "AUTO_OCR_EXTRACTION", False):
             ocr_kws = self.text_search.extract_deterministic_keywords(query)
         else:
@@ -300,6 +311,10 @@ class SearchService:
             return candidates
 
         ocr_matches = self.text_search.search_candidates(ocr_kws, boost_score=config.OCR_BOOST_WEIGHT)
+        timed_matches: Dict[str, List[Tuple[float, Dict[str, Any]]]] = {}
+        for (video, _), info in ocr_matches.items():
+            if info.get("pts_time") is not None:
+                timed_matches.setdefault(video, []).append((float(info["pts_time"]), info))
         boost_count = 0
         for c in candidates:
             base_score = normalized_score(c)
@@ -308,8 +323,15 @@ class SearchService:
             v_id = c.get("video_id", "")
             k_name = str(c.get("keyframe_name") or c.get("frame_id", ""))
             key = (v_id, k_name)
-            if key in ocr_matches:
-                match_info = ocr_matches[key]
+            match_info = ocr_matches.get(key)
+            if match_info is None and c.get("pts_time") is not None:
+                gap, nearest = min(
+                    ((abs(time_ - float(c["pts_time"])), info) for time_, info in timed_matches.get(v_id, ())),
+                    key=lambda pair: pair[0], default=(float("inf"), None),
+                )
+                if gap <= config.OCR_MATCH_WINDOW:
+                    match_info = nearest
+            if match_info is not None:
                 c["score"] = (base_score + max(0.0, config.OCR_BOOST_WEIGHT)) / (1.0 + max(0.0, config.OCR_BOOST_WEIGHT))
                 c["ocr_match"] = match_info["matched_keyword"]
                 boost_count += 1
@@ -332,12 +354,66 @@ class SearchService:
         candidates = self.apply_ocr_boost(candidates, query, ocr_text)
         return self.format_results(candidates, limit=top_k)
 
+    def asr_only_search(self, asr_text: str, ocr_text: str = "", top_k: int = 1000) -> Tuple[List[Dict[str, Any]], str]:
+        """Search by speech alone: the first keyframe of every matching transcript segment."""
+        hits, warning = self.asr_search.search(asr_text)
+        if warning:
+            return [], warning
+        rows: List[Dict[str, Any]] = []
+        if hits:
+            self.retriever.require_loaded()
+            segments = pl.DataFrame(hits).with_row_index("order").sort("start")
+            frames = self.retriever.meta_df.filter(
+                pl.col("video_id").is_in(segments["video_id"].unique().implode())
+            ).sort("pts_time")
+            rows = (
+                segments.join_asof(frames, left_on="start", right_on="pts_time", by="video_id",
+                                   strategy="forward", check_sortedness=False)
+                .filter(pl.col("pts_time") < pl.col("end"))
+                .sort("order")
+                .unique("faiss_idx", keep="first", maintain_order=True)
+                .head(top_k)
+                .to_dicts()
+            )
+        if not rows:
+            return [], "Không có đoạn thoại nào khớp ASR."
+        # Rank-based scores keep the transcript order and match what the UI shows elsewhere.
+        results = weighted_rrf([rows], [1.0], config.RRF_RANK_CONSTANT)
+        for row in results:
+            row["asr_match"] = {key: row[key] for key in ("keyword", "text", "start", "end")}
+        if ocr_text.strip():
+            results = self.apply_ocr_boost(results, "", ocr_text)
+        return self.format_results(results, limit=top_k), ""
+
+    def ocr_only_search(self, ocr_text: str, top_k: int = 1000) -> Tuple[List[Dict[str, Any]], str]:
+        """Search by on-screen text alone: one frame per run of matching keyframes."""
+        if self.text_search is None:
+            return [], "Tìm OCR đang tắt."
+        hits, warning = self.text_search.search(self._manual_ocr_keywords(ocr_text))
+        if warning:
+            return [], warning
+        rows: List[Dict[str, Any]] = []
+        if hits:
+            self.retriever.require_loaded()
+            rows = (
+                pl.DataFrame(hits).select("video_id", "keyframe_name", "keyword")
+                .join(self.retriever.meta_df, on=["video_id", "keyframe_name"], maintain_order="left")
+                .head(top_k)
+                .to_dicts()
+            )
+        if not rows:
+            return [], "Không có chữ trên hình khớp OCR."
+        results = weighted_rrf([rows], [1.0], config.RRF_RANK_CONSTANT)
+        for row in results:
+            row["ocr_match"] = row["keyword"]
+        return self.format_results(results, limit=top_k), ""
+
     def _populate_missing_temporal_r2(
         self,
         r1: List[Dict[str, Any]],
         r2_by_vid: Dict[str, List[Dict[str, Any]]],
         second_query: str,
-        max_frame_gap: int,
+        max_gap_seconds: float,
     ) -> None:
         """Search Event 2 inside top Event 1 videos that missed global top-K."""
         search_in_video_batch = getattr(self.retriever, "search_in_video_batch", None)
@@ -348,24 +424,24 @@ class SearchService:
         if video_budget == 0:
             return
 
-        r1_frames_by_vid: Dict[str, List[int]] = {}
+        r1_times_by_vid: Dict[str, List[float]] = {}
         candidate_vids: List[str] = []
         for item in r1:
             vid = item.get("video_id", "")
             if not vid:
                 continue
-            if vid not in r1_frames_by_vid:
+            if vid not in r1_times_by_vid:
                 if len(candidate_vids) >= video_budget:
                     continue
-                r1_frames_by_vid[vid] = []
+                r1_times_by_vid[vid] = []
                 candidate_vids.append(vid)
-            r1_frames_by_vid[vid].append(int(item.get("frame_id", 0)))
+            r1_times_by_vid[vid].append(float(item.get("pts_time") or 0.0))
 
         missing_vids = [
             vid for vid in candidate_vids
             if not any(
-                0 < int(target.get("frame_id", 0)) - f1 <= max_frame_gap
-                for f1 in r1_frames_by_vid[vid]
+                0 < float(target.get("pts_time") or 0.0) - t1 <= max_gap_seconds
+                for t1 in r1_times_by_vid[vid]
                 for target in r2_by_vid.get(vid, ())
             )
         ]
@@ -409,27 +485,26 @@ class SearchService:
             r2_by_vid.setdefault(vid, []).append(item)
 
         # Score boost for chronological temporal proximity (event 2 follows event 1 in same video)
-        MAX_FRAME_GAP = 1500  # ~50 seconds at 30fps
+        MAX_GAP_SECONDS = 50.0  # seconds, because videos are 25, 26 or 30 fps
 
         # Rescue r1 candidate videos that missed global r2 top-K via local in-video search.
-        self._populate_missing_temporal_r2(r1, r2_by_vid, second_query, MAX_FRAME_GAP)
+        self._populate_missing_temporal_r2(r1, r2_by_vid, second_query, MAX_GAP_SECONDS)
 
         boosted: List[Dict[str, Any]] = []
 
         for item in r1:
             item_copy = dict(item)
             vid = item_copy.get("video_id", "")
-            frame1 = int(item_copy.get("frame_id", 0))
+            time1 = float(item_copy.get("pts_time") or 0.0)
             base_score = float(item_copy.get("score", 0.0))
 
             max_boost = 0.0
             if vid in r2_by_vid:
                 for target in r2_by_vid[vid]:
-                    frame2 = int(target.get("frame_id", 0))
-                    gap = frame2 - frame1
-                    if 0 < gap <= MAX_FRAME_GAP:
+                    gap = float(target.get("pts_time") or 0.0) - time1
+                    if 0 < gap <= MAX_GAP_SECONDS:
                         target_score = float(target.get("score", 0.0))
-                        boost = target_score * (MAX_FRAME_GAP - gap) / MAX_FRAME_GAP
+                        boost = target_score * (MAX_GAP_SECONDS - gap) / MAX_GAP_SECONDS
                         if boost > max_boost:
                             max_boost = boost
 
@@ -473,13 +548,13 @@ class SearchService:
                 by_vid.setdefault(vid, []).append(item)
             event_by_vid.append(by_vid)
 
-        MAX_FRAME_GAP = 1800  # ~60 seconds at 30fps
+        MAX_GAP_SECONDS = 60.0
         boosted: List[Dict[str, Any]] = []
 
         for item in event_results[0]:
             item_copy = dict(item)
             vid = item_copy.get("video_id", "")
-            current_frame = int(item_copy.get("frame_id", 0))
+            current_time = float(item_copy.get("pts_time") or 0.0)
             base_score = float(item_copy.get("score", 0.0))
 
             total_boost = 0.0
@@ -490,21 +565,21 @@ class SearchService:
                     break
 
                 best_sub_boost = 0.0
-                next_frame = None
+                next_time = None
                 for target in by_vid[vid]:
-                    f2 = int(target.get("frame_id", 0))
-                    gap = f2 - current_frame
-                    if 0 < gap <= MAX_FRAME_GAP:
+                    t2 = float(target.get("pts_time") or 0.0)
+                    gap = t2 - current_time
+                    if 0 < gap <= MAX_GAP_SECONDS:
                         target_score = float(target.get("score", 0.0))
-                        boost = target_score * (MAX_FRAME_GAP - gap) / MAX_FRAME_GAP
+                        boost = target_score * (MAX_GAP_SECONDS - gap) / MAX_GAP_SECONDS
                         if boost > best_sub_boost:
                             best_sub_boost = boost
-                            next_frame = f2
+                            next_time = t2
 
-                if next_frame is not None:
+                if next_time is not None:
                     matched_events += 1
                     total_boost += best_sub_boost
-                    current_frame = next_frame
+                    current_time = next_time
                 else:
                     break
 
@@ -547,11 +622,13 @@ class SearchService:
         if len(vecs) == 1:
             query_vec = vecs[0].reshape(1, -1)
         else:
-            blended = config.MIXED_IMAGE_WEIGHT * vecs[0] + config.MIXED_TEXT_WEIGHT * vecs[1]
+            blended = config.MIXED_TEXT_WEIGHT * vecs[0] + config.MIXED_IMAGE_WEIGHT * vecs[1]
             norm = np.linalg.norm(blended)
             query_vec = (blended / (norm + 1e-8)).astype(np.float32).reshape(1, -1)
 
-        results = self.retriever.search(query_vec, top_k=top_k)
+        # Rank-based scores, as in text search: raw cosines are so close together
+        # that any OCR/ASR boost would override the visual order.
+        results = weighted_rrf([self.retriever.search(query_vec, top_k=top_k)], [1.0], config.RRF_RANK_CONSTANT)
         if ocr_text.strip():
             results = self.apply_ocr_boost(results, "", ocr_text)
         return self.format_results(results, limit=top_k)
@@ -725,6 +802,33 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
                 next_query = data.get("Next_query", "")
                 queries = [q for q in [first_query, next_query] if q and q.strip()]
 
+            ocr_text = data.get("ocr_text", "")
+            if not isinstance(ocr_text, str):
+                raise HTTPException(status_code=422, detail="ocr_text must be a string")
+            asr_text = data.get('asr_text', '')
+            if not isinstance(asr_text, str):
+                raise HTTPException(status_code=422, detail='asr_text must be a string')
+
+            # No description: search the transcript (OCR only boosts it), or else the on-screen text.
+            if (asr_text.strip() or ocr_text.strip()) and not any(q and q.strip() for q in queries):
+                asr_warning = ocr_warning = ""
+                if asr_text.strip():
+                    results, asr_warning = service.asr_only_search(asr_text, ocr_text)
+                else:
+                    results, ocr_warning = service.ocr_only_search(ocr_text)
+                service.last_results = results
+                return {
+                    "kq": results,
+                    "fquery": "",
+                    "nquery": "",
+                    "queries": [],
+                    "asr_warning": asr_warning,
+                    "ocr_warning": ocr_warning,
+                    "ocr_mode": "manual" if ocr_text.strip() else "off",
+                    "asr_mode": "manual" if asr_text.strip() else "off",
+                    "total_results": len(results)
+                }
+
             if not queries:
                 return {
                     "kq": [],
@@ -734,12 +838,6 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
                     "total_results": 0
                 }
 
-            ocr_text = data.get("ocr_text", "")
-            if not isinstance(ocr_text, str):
-                raise HTTPException(status_code=422, detail="ocr_text must be a string")
-            asr_text = data.get('asr_text', '')
-            if not isinstance(asr_text, str):
-                raise HTTPException(status_code=422, detail='asr_text must be a string')
             auto_ocr = bool(data.get("auto_ocr", False))
             auto_asr = bool(data.get("auto_asr", False))
 
