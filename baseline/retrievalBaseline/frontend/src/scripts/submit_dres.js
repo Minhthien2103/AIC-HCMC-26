@@ -353,6 +353,8 @@ async function submit_to_dres_v2(directFrame = null) {
     try { selectedFrame = normalizePinnedFrame(firstItem); }
     catch (error) { showTemporaryAlert(error.message, 'warning'); return; }
     const videoId = selectedFrame.videoId;
+    const addMp4 = document.getElementById('dres-add-mp4')?.checked === true;
+    const submittedVideoId = dresMediaName(videoId, addMp4);
     const ms = Math.round(selectedFrame.timeSeconds * 1000);
 
     // 4. Xác định Task hiện tại (KIS / Q&A / TRAKE)
@@ -378,7 +380,7 @@ async function submit_to_dres_v2(directFrame = null) {
 
     if (['kis', 'kis-v', 'qa', 'vqa', 'kis-qa'].includes(currentTask)) {
         try {
-            body = buildKisQaBody(selectedFrame, currentTask, vqaInputs[selectedFrame.key]);
+            body = buildKisQaBody(selectedFrame, currentTask, vqaInputs[selectedFrame.key], addMp4);
         } catch (error) {
             showTemporaryAlert(error.message, 'warning');
             const input = Array.from(document.querySelectorAll('.vqa-input'))
@@ -408,7 +410,7 @@ async function submit_to_dres_v2(directFrame = null) {
             }
         }
 
-        const trakeString = `TR-${videoId}-${frameListStr.replace(/\s+/g, '')}`;
+        const trakeString = `TR-${submittedVideoId}-${frameListStr.replace(/\s+/g, '')}`;
         body = {
             "answerSets": [{
                 "answers": [{

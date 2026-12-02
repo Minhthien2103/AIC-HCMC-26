@@ -62,12 +62,18 @@ function validateQaAnswer(value) {
   return answer; // Preserve leading zeroes, e.g. 007.
 }
 
-function buildKisQaBody(item, task, answer) {
+function dresMediaName(videoId, addMp4 = false) {
+  const name = String(videoId).trim();
+  return addMp4 ? name.replace(/(?:\.mp4)+$/i, '') + '.mp4' : name;
+}
+
+function buildKisQaBody(item, task, answer, addMp4 = false) {
   const frame = normalizePinnedFrame(item);
+  const mediaName = dresMediaName(frame.videoId, addMp4);
   const ms = Math.round(frame.timeSeconds * 1000);
   if (['qa', 'vqa', 'kis-qa'].includes(task)) {
-    return { answerSets: [{ answers: [{ text: `${validateQaAnswer(answer)}-${frame.videoId}-${ms}` }] }] };
+    return { answerSets: [{ answers: [{ text: `${validateQaAnswer(answer)}-${mediaName}-${ms}` }] }] };
   }
   if (!['kis', 'kis-v'].includes(task)) throw new Error('Loại bài không được hỗ trợ.');
-  return { answerSets: [{ answers: [{ mediaItemName: frame.videoId, start: ms, end: ms }] }] };
+  return { answerSets: [{ answers: [{ mediaItemName: mediaName, start: ms, end: ms }] }] };
 }
