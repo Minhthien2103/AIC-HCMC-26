@@ -9,7 +9,7 @@ function fixture(fetch) {
   const get = id => { if (!elements.has(id)) elements.set(id, {addEventListener() {}, value:''}); return elements.get(id); };
   const updates = [];
   const context = vm.createContext({document:{getElementById:get, querySelectorAll:()=>[]},
-    window:{}, console:{error() {}}, AbortController, performance, debounce:fn=>fn,
+    window:{}, console:{log() {}, error() {}}, AbortController, performance, debounce:fn=>fn,
     searchCache:new Map(), currentAbortController:null, fetch,
     toggleLoadingIndicator() {}, updateUIWithSearchResults:items=>updates.push(items)});
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../baseline/retrievalBaseline/frontend/src/scripts/query_backend.js'), 'utf8'), context);
@@ -77,6 +77,49 @@ test('search error is shown and previous frames are cleared; failed queries are 
   assert.equal(f.updates.at(-1).length,0);
   await f.run("performSearchMulti(['đua xe đạp'])");
   assert.equal(calls,2);
+});
+
+test('image search failure is shown instead of leaving old frames on screen', async () => {
+  const f=fixture(async()=>({ok:false,status:500,json:async()=>({detail:'FAISS index not loaded'})}));
+  const area={style:{display:'block'}, querySelector:()=>({src:'data:image/png;base64,AAAA'})};
+  f.get('search-scene-1').querySelector=selector=>selector==='.image-drop-area' ? area : null;
+  await f.run('performSearchFromInputs()');
+  assert.equal(f.get('query-error').hidden,false);
+  assert.match(f.get('query-error').textContent,/FAISS index not loaded/);
+  assert.equal(f.updates.at(-1).length,0);
+});
+
+test('ASR alone searches without a description; empty inputs send nothing', async () => {
+  const requests=[];
+  const f=fixture(async(url, options)=>{
+    requests.push({url, body:JSON.parse(options.body)});
+    return {ok:true,json:async()=>({kq:[{id:7}], queries:[]})};
+  });
+  f.get('search-scene-1').querySelector=()=>null;
+  await f.run('performSearchFromInputs()');
+  assert.equal(requests.length, 0);
+  f.get('asr-text-input').value=' múa lân ';
+  await f.run('performSearchFromInputs()');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /\/TextQuery$/);
+  assert.equal(requests[0].body.asr_text, 'múa lân');
+  assert.equal(f.updates.at(-1)[0].id, 7);
+});
+
+test('OCR alone searches without a description and shows the OCR warning', async () => {
+  const requests=[];
+  const f=fixture(async(url, options)=>{
+    requests.push(JSON.parse(options.body));
+    return {ok:true,json:async()=>({kq:[], queries:[], ocr_warning:'Không có chữ trên hình khớp OCR.'})};
+  });
+  f.get('search-scene-1').querySelector=()=>null;
+  f.get('ocr-text-input').value=' 115 ';
+  await f.run('performSearchFromInputs()');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].ocr_text, '115');
+  assert.match(f.get('query-error').textContent, /khớp OCR/);
 });
 
 test('late response cannot replace a newer cached result and its query explanation', async () => {

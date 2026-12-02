@@ -10,7 +10,7 @@ function handleEnterKeyPress(event) {
 
 // Show the exact strings encoded by the model, including fallback translations.
 function showQueryPreparation(payload, error = '') {
-  error = error || payload?.asr_warning || '';
+  error = error || payload?.asr_warning || payload?.ocr_warning || '';
   const errorElement = document.getElementById('query-error');
   if (errorElement) {
     errorElement.textContent = error;
@@ -54,7 +54,7 @@ const performSearchMulti = debounce(async function (queries, ocrText = '', asrTe
   const requestId = ++latestTextRequest;
   if (currentAbortController) currentAbortController.abort();
   currentAbortController = null;
-  if (!queries || !queries.some(query => query.trim())) {
+  if (!asrText.trim() && !ocrText.trim() && (!queries || !queries.some(query => query.trim()))) {
     toggleLoadingIndicator(false);
     return;
   }
@@ -168,13 +168,18 @@ async function performSearchFromInputs() {
         })
       });
 
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const resJson = await response.json();
+      if (!response.ok) {
+        throw new Error(typeof resJson.detail === 'string' ? resJson.detail : `HTTP ${response.status}`);
+      }
       data = resJson;
       updateUIWithSearchResults(resJson.kq);
       showQueryPreparation(resJson);
     } catch (err) {
       console.error("[Visual Search Error]", err);
+      data = {kq: []};
+      updateUIWithSearchResults([]);
+      showQueryPreparation(null, `Không thể tìm kiếm: ${err.message}`);
     } finally {
       toggleLoadingIndicator(false);
     }
@@ -189,7 +194,8 @@ async function performSearchFromInputs() {
   });
 
   const activeQueries = queries.filter(q => q.length > 0);
-  if (activeQueries.length === 0) {
+  // A transcript phrase or on-screen text alone is a valid search.
+  if (activeQueries.length === 0 && !asrText && !ocrText) {
     toggleLoadingIndicator(false);
     return;
   }

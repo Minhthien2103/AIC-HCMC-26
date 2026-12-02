@@ -14,6 +14,7 @@ class RetrievalEngine:
         self.index = None
         self.meta_df = None
         self._video_row_index: dict[str, np.ndarray] | None = None
+        self.load_error = ""
 
         self._load_engine()
 
@@ -35,12 +36,20 @@ class RetrievalEngine:
                 if actual != expected:
                     raise ValueError("metadata faiss_idx must be contiguous 0..N-1")
             else:
-                print(f"    Path not found: FAISS index ({self.index_path}) and Metadata ({self.metadata_path})")
+                missing = [str(p) for p in (self.index_path, self.metadata_path) if not p.exists()]
+                self.load_error = f"Path not found: {', '.join(missing)}"
+                print(f"    {self.load_error}")
 
         except Exception as e:
+            self.load_error = f"{self.index_path} / {self.metadata_path}: {e}"
             print(f"    Loading FAISS, Metadata Error: {e}")
             self.index = None
             self.meta_df = None
+
+    def require_loaded(self) -> None:
+        # The server still starts without an index, but a search must not look like "no results".
+        if self.index is None or self.meta_df is None:
+            raise RuntimeError(f"FAISS index/metadata not loaded. {self.load_error}")
 
 
     def search(self, query_vector: np.ndarray, top_k: int = 100) -> list[dict]:
@@ -53,8 +62,7 @@ class RetrievalEngine:
         FAISS remains CPU-backed in Colab, while batching removes Python-call
         overhead after CLIP encodes all query variants on CUDA.
         """
-        if self.index is None or self.meta_df is None:
-            return []
+        self.require_loaded()
 
         query_vectors = np.asarray(query_vectors, dtype="float32")
         if query_vectors.ndim == 1:
@@ -102,8 +110,7 @@ class RetrievalEngine:
 
     def search_in_video_batch(self, query_vectors: np.ndarray, video_id: str, top_k: int = 5) -> list[list[dict]]:
         """Search one video's vectors once for many query variants."""
-        if self.index is None or self.meta_df is None:
-            return []
+        self.require_loaded()
 
         faiss_indices = self._video_faiss_indices(video_id)
         if faiss_indices is None or len(faiss_indices) == 0:

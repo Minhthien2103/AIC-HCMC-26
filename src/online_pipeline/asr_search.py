@@ -1,4 +1,4 @@
-"""Manual transcript matching, restricted to existing visual candidates."""
+"""Manual transcript matching: rerank visual candidates, or search the transcript alone."""
 import math
 import re
 import unicodedata
@@ -12,6 +12,10 @@ from src.online_pipeline.score_fusion import normalized_score
 def normalize_text(text):
     text = unicodedata.normalize('NFC', str(text)).casefold()
     return ' '.join(re.findall(r'\w+', text, flags=re.UNICODE))
+
+
+def split_phrases(manual_text):
+    return list(dict.fromkeys(filter(None, (normalize_text(p) for p in manual_text.split(',')))))
 
 
 class ASRSearchEngine:
@@ -45,13 +49,31 @@ class ASRSearchEngine:
             self.rows, self.signature = [], None
             self.warning = f'Không đọc được transcript ASR ({type(exc).__name__}); kết quả hiện tại chưa dùng ASR.'
 
+    def search(self, manual_text):
+        """Segments matching any phrase, grouped by video; richer matches, then busier videos, first."""
+        self.reload_if_changed()
+        if self.warning:
+            return [], self.warning
+        phrases = split_phrases(manual_text)
+        videos = {}
+        for video, start, end, normalized, text in self.rows:
+            found = [phrase for phrase in phrases if f' {phrase} ' in f' {normalized} ']
+            if found:
+                videos.setdefault(video, []).append(dict(
+                    video_id=video, start=start, end=end, text=text,
+                    keyword=', '.join(found), matched=len(found)))
+        for hits in videos.values():
+            hits.sort(key=lambda hit: (-hit['matched'], hit['start']))
+        ranked = sorted(videos.values(), key=lambda hits: (-hits[0]['matched'], -len(hits), hits[0]['video_id']))
+        return [hit for hits in ranked for hit in hits], ''
+
     def boost(self, results, manual_text, weight=0.2):
         if not manual_text.strip():
             return results, ''
         self.reload_if_changed()
         if self.warning:
             return results, self.warning
-        phrases = list(dict.fromkeys(filter(None, (normalize_text(p) for p in manual_text.split(',')))))
+        phrases = split_phrases(manual_text)
         matches = {}
         videos = {str(row.get('entity', {}).get('video', '')) for row in results}
         for video, start, end, normalized, text in self.rows:

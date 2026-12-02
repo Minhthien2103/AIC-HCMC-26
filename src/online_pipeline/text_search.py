@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -19,6 +20,12 @@ logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OCR_PATH = REPO_ROOT / "indexes" / "ocr_text.parquet"
+
+
+def _strip_diacritics(text: pl.Expr) -> pl.Expr:
+    # "đ" is a letter of its own, so NFD does not split it into "d" plus a mark.
+    return (text.str.normalize("NFD").str.replace_all(r"\p{Mn}", "")
+            .str.replace_all("đ", "d").str.replace_all("Đ", "D"))
 
 
 class TextSearchEngine:
@@ -33,7 +40,9 @@ class TextSearchEngine:
         """Load or reload the OCR table if it exists."""
         if self.ocr_path.is_file():
             try:
-                self.df = pl.read_parquet(self.ocr_path)
+                self.df = pl.read_parquet(self.ocr_path).with_columns(
+                    _strip_diacritics(pl.col("ocr_text")).alias("ocr_folded")
+                )
                 logger.info(f"Loaded OCR database: {len(self.df):,} records from {self.ocr_path}")
             except Exception as e:
                 logger.warning(f"Failed to load OCR parquet {self.ocr_path}: {e}")
@@ -90,12 +99,50 @@ class TextSearchEngine:
 
         return sorted(list(keywords), key=lambda x: len(x), reverse=True)
 
+    def search(self, keywords: List[str], merge_gap: float = 4.0) -> Tuple[List[Dict[str, Any]], str]:
+        """OCR-only search: one hit per run of nearby matching frames, grouped by video.
+
+        Runs matching more keywords, then videos with more runs, come first.
+        """
+        if self.df is None:
+            self._load_table()
+        if self.df is None:
+            return [], "Chưa có dữ liệu OCR (indexes/ocr_text.parquet)."
+
+        frames: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for keyword in keywords:
+            for (video_id, name), info in self.search_candidates([keyword]).items():
+                frame = frames.setdefault((video_id, name), {
+                    "video_id": video_id, "keyframe_name": name, "pts_time": info["pts_time"], "found": []})
+                frame["found"].append(keyword)
+
+        runs: Dict[str, List[List[Dict[str, Any]]]] = {}
+        for frame in sorted(frames.values(), key=lambda f: (f["video_id"], f["pts_time"])):
+            video_runs = runs.setdefault(frame["video_id"], [])
+            if video_runs and frame["pts_time"] - video_runs[-1][-1]["pts_time"] <= merge_gap:
+                video_runs[-1].append(frame)
+            else:
+                video_runs.append([frame])
+
+        videos = []
+        for video_runs in runs.values():
+            # Each run shows its earliest frame among those matching the most keywords.
+            best = [max(run, key=lambda f: len(f["found"])) for run in video_runs]
+            hits = [{"video_id": f["video_id"], "keyframe_name": f["keyframe_name"], "pts_time": f["pts_time"],
+                     "keyword": ", ".join(f["found"]), "matched": len(f["found"])} for f in best]
+            videos.append(sorted(hits, key=lambda h: (-h["matched"], h["pts_time"])))
+        videos.sort(key=lambda hits: (-hits[0]["matched"], -len(hits), hits[0]["video_id"]))
+        return [hit for hits in videos for hit in hits], ""
+
     def search_candidates(
         self,
         keywords: List[str],
         boost_score: float = 0.35
     ) -> Dict[Tuple[str, str], Dict[str, Any]]:
-        """Search OCR database for keyframes containing any of the keywords.
+        """Search OCR database for keyframes containing any keyword as whole words.
+
+        A keyword typed without diacritics also matches accented text; a keyword
+        typed with diacritics must match them. Case is always ignored.
 
         Returns a dictionary mapping (video_id, keyframe_name) -> {
             'boost': boost_score,
@@ -113,14 +160,17 @@ class TextSearchEngine:
         results: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
         for kw in keywords:
-            clean_kw = kw.strip()
+            clean_kw = unicodedata.normalize("NFC", kw.strip())
             if len(clean_kw) < 2:
                 continue
+            unaccented = pl.select(_strip_diacritics(pl.lit(clean_kw))).item() == clean_kw
+            column = "ocr_folded" if unaccented else "ocr_text"
 
-            # Case-insensitive substring match in polars
-            pattern = f"(?i){re.escape(clean_kw)}"
+            # Whole-word match, so "08" does not hit the timestamp "06830807".
+            # Polars regex has no lookaround, hence the explicit boundary groups.
+            pattern = rf"(?i)(?:^|\W){re.escape(clean_kw)}(?:\W|$)"
             try:
-                matched_df = self.df.filter(pl.col("ocr_text").str.contains(pattern))
+                matched_df = self.df.filter(pl.col(column).str.contains(pattern))
                 if len(matched_df) == 0:
                     continue
 

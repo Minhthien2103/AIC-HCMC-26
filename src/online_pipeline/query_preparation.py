@@ -35,9 +35,10 @@ def prepare_english(query, expander):
         except Exception as error:
             logger.warning("Translation fallback for %r: %s", query, error)
             variants = [query]
-        if variants == [query]:
-            source = "original"
     variants = [value.strip() for value in variants if value.strip()][:3]
+    # Also covers the expander's own fallback, which returns the query when translation fails.
+    if variants == [query]:
+        source = "original"
     return {"input": query, "source": source, "english": variants, "warnings": []}
 
 
@@ -85,14 +86,16 @@ def split_for_encoder(text, count_tokens, limit):
 
 
 def prepare_chunks(plan, encoder, branch_weights):
-    chunks, weights = [], []
+    chunks, weights, primary_chunks = [], [], 0
     for index, text in enumerate(plan["english"]):
         parts = split_for_encoder(text, encoder.text_token_count, encoder.text_context_length)
+        if index == 0:
+            primary_chunks = len(parts)
         chunks.extend(parts)
         weights.extend([float(branch_weights[index]) / len(parts)] * len(parts))
     warnings = list(plan["warnings"])
     if len(chunks) > len(plan["english"]):
         warnings.append("Mô tả dài đã được chia thành nhiều đoạn để giữ cả chi tiết cuối câu.")
-    return dict(plan, chunks=chunks, weights=weights, warnings=warnings,
+    return dict(plan, chunks=chunks, weights=weights, warnings=warnings, primary_chunks=primary_chunks,
                 token_counts=[encoder.text_token_count(text) for text in chunks],
                 token_limit=encoder.text_context_length)

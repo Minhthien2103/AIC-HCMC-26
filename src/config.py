@@ -61,6 +61,8 @@ ENABLE_OCR_SEARCH = os.getenv("AIC_ENABLE_OCR_SEARCH", "true").lower() == "true"
 AUTO_OCR_EXTRACTION = os.getenv("AIC_AUTO_OCR_EXTRACTION", "false").lower() == "true"
 OCR_PARQUET_PATH = INDEX_DIR / "ocr_text.parquet"
 OCR_BOOST_WEIGHT = float(os.getenv("AIC_OCR_BOOST_WEIGHT", "0.35"))
+# OCR was sampled every 4th keyframe, so a match also covers frames this many seconds away.
+OCR_MATCH_WINDOW = float(os.getenv("AIC_OCR_MATCH_WINDOW", "2.0"))
 
 # ── VLM Reranking Configuration (Qwen2.5-VL-3B 4-bit) ───────────────────────
 ENABLE_VLM_RERANK = os.getenv("AIC_ENABLE_VLM_RERANK", "false").lower() == "true"

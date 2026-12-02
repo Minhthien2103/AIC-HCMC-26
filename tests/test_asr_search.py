@@ -58,6 +58,26 @@ class ASRTests(unittest.TestCase):
         self.assertIs(result, self.rows)
         self.assertTrue(warning)
 
+    def test_search_groups_by_video_and_ranks_richer_matches_first(self):
+        rows = [('ONE', 0, 'múa lân'),
+                ('MANY', 26, 'múa lân'), ('MANY', 0, 'múa lân'),
+                ('BOTH', 13, 'múa lân'), ('BOTH', 39, 'lễ hội MÚA LÂN'),
+                ('NONE', 0, 'múa lâng')]
+        pl.DataFrame([dict(video_id=v, start=float(s), end=s + 15.0, text=t) for v, s, t in rows],
+                     schema=SCHEMA).write_parquet(self.path)
+        hits, warning = self.engine.search('Múa Lân, lễ hội')
+        self.assertFalse(warning)
+        self.assertEqual([(h['video_id'], h['start']) for h in hits],
+                         [('BOTH', 39), ('BOTH', 13), ('MANY', 0), ('MANY', 26), ('ONE', 0)])
+        self.assertEqual(hits[0]['text'], 'lễ hội MÚA LÂN')
+        self.assertEqual(hits[0]['keyword'], 'múa lân, lễ hội')
+        self.assertEqual(self.engine.search(' , '), ([], ''))
+
+    def test_search_without_transcript_returns_warning(self):
+        hits, warning = self.engine.search('múa lân')
+        self.assertEqual(hits, [])
+        self.assertTrue(warning)
+
     def test_batching_preserves_timestamps_and_flushes_tail_after_silence(self):
         batches = []
         class Recognizer:
