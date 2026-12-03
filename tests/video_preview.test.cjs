@@ -50,3 +50,11 @@ test('clicked frame identity is used rather than stale global results', async ()
   assert.equal(elements.vid_details.src, 'http://localhost:8008/videos/L01_V001.mp4');
   assert.equal(elements.vid_details.playerInstance.initialTime, 19);
 });
+
+test('video modal stacks above isolated result card badges', () => {
+  const showVideoCss = fs.readFileSync(path.join(__dirname, '../baseline/retrievalBaseline/frontend/src/styles/show_video.css'), 'utf8');
+  const darkThemeCss = fs.readFileSync(path.join(__dirname, '../baseline/retrievalBaseline/frontend/src/styles/dark_theme.css'), 'utf8');
+  const detailsZ = Number(showVideoCss.match(/\.Details\s*\{[^}]*z-index:\s*(\d+)/)?.[1] || 0);
+  assert.ok(detailsZ >= 1500, `Expected .Details z-index >= 1500, got ${detailsZ}`);
+  assert.match(darkThemeCss, /\.list\s+\.img-dis,\s*\.rows\s+\.img-dis\s*\{[^}]*isolation:\s*isolate/s);
+});

@@ -490,6 +490,7 @@ textarea[name="Text_Query"]:focus {
   border-radius: 8px !important;
   overflow: hidden !important;
   position: relative !important;
+  isolation: isolate !important;
   transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease !important;
 }
 
