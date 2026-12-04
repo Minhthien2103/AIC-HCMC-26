@@ -37,16 +37,30 @@ except ImportError:
     print("[ERROR] open_clip is not installed in current environment.")
     sys.exit(1)
 
-SIGLIP_MODEL_NAME = "ViT-SO400M-14-SigLIP"
-SIGLIP_PRETRAINED = "webli"
-SIGLIP_DIM = 1152
+from src import config
+
+SIGLIP_MODEL_NAME = config.CLIP_MODEL_NAME   # follows AIC_MODEL_TYPE
+SIGLIP_PRETRAINED = config.CLIP_PRETRAINED
+SIGLIP_DIM = config.CLIP_DIM
+
+
+def refresh_maps(map_dir: Path, media_base: str, prefixes: set[str]) -> int:
+    """Re-download the keyframe CSVs of `prefixes` from the media server, whose copy is authoritative."""
+    import re
+    with urllib.request.urlopen(f"{media_base}/map-keyframes/", timeout=30) as response:
+        names = re.findall(r'href="([^"/]+\.csv)"', response.read().decode("utf-8", "replace"))
+    names = [n for n in names if n.split("_")[0] in prefixes]
+    for name in names:
+        with urllib.request.urlopen(f"{media_base}/map-keyframes/{name}", timeout=30) as response:
+            (map_dir / name).write_bytes(response.read())
+    return len(names)
 
 
 def fetch_and_preprocess(url: str, preprocess_fn, retries: int = 2) -> torch.Tensor | None:
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "AIC-SigLIP-Extractor/1.0"})
-            with urllib.request.urlopen(req, timeout=4) as response:
+            with urllib.request.urlopen(req, timeout=10) as response:
                 img = Image.open(io.BytesIO(response.read())).convert("RGB")
                 return preprocess_fn(img)
         except Exception:
@@ -92,25 +106,32 @@ def process_video_siglip(
 
     # 2. Batch inference
     all_embeddings: list[np.ndarray] = []
-    blank_tensor = preprocess_fn(Image.new("RGB", (224, 224), color="black"))
 
-    for i in range(0, total_frames, batch_size):
-        batch_names = rows[i : i + batch_size]
-        urls = [f"{media_base}/keyframes/{video_id}/{name}.jpg" for name in batch_names]
+    batches = [rows[i : i + batch_size] for i in range(0, total_frames, batch_size)]
 
-        # Parallel network fetching
-        with ThreadPoolExecutor(max_workers=min(workers, len(urls))) as executor:
-            tensors = list(executor.map(lambda u: fetch_and_preprocess(u, preprocess_fn), urls))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        def submit(names: list[str]):
+            return [executor.submit(fetch_and_preprocess, f"{media_base}/keyframes/{video_id}/{name}.jpg", preprocess_fn)
+                    for name in names]
 
-        valid_tensors = [t if t is not None else blank_tensor for t in tensors]
-        batch_tensor = torch.stack(valid_tensors).to(device)
+        # Download and decode the next batch while the GPU encodes the current one.
+        pending = submit(batches[0])
+        for index, batch_names in enumerate(batches):
+            tensors = [future.result() for future in pending]
+            pending = submit(batches[index + 1]) if index + 1 < len(batches) else []
 
-        with torch.inference_mode(), torch.cuda.amp.autocast(enabled=(device == "cuda")):
-            features = model.encode_image(batch_tensor)
-            # L2-normalize
-            features = features / features.norm(dim=-1, keepdim=True)
-            batch_np = features.cpu().float().numpy().astype(np.float16)
-            all_embeddings.append(batch_np)
+            missing = [name for name, t in zip(batch_names, tensors) if t is None]
+            if missing:
+                for future in pending:
+                    future.cancel()
+                # A blank placeholder would be indexed as a real frame; fail so a rerun retries this video.
+                return 0, time.time() - start_t, f"Could not fetch {len(missing)} frame(s), first: {missing[0]}"
+            batch_tensor = torch.stack(tensors).to(device)
+
+            with torch.inference_mode(), torch.autocast(device, enabled=(device == "cuda")):
+                features = model.encode_image(batch_tensor)
+                features = features / features.norm(dim=-1, keepdim=True)
+                all_embeddings.append(features.cpu().float().numpy().astype(np.float16))
 
     # 3. Save .npy
     full_array = np.vstack(all_embeddings)
@@ -127,7 +148,10 @@ def process_video_siglip(
 def main():
     parser = argparse.ArgumentParser(description="Extract SigLIP-SO400M features using local RTX 4060 GPU.")
     parser.add_argument("--map-dir", type=str, default="data/map-keyframes")
-    parser.add_argument("--out-dir", type=str, default="data/siglip-features-so400m")
+    parser.add_argument("--out-dir", type=str, default=str(config.CLIP_FEATURES_DIR))
+    parser.add_argument("--refresh-maps", type=str, default="",
+                        help="Comma-separated groups whose CSVs are re-downloaded from the media server first")
+    parser.add_argument("--limit", type=int, default=0, help="Only process the first N videos (smoke test)")
     parser.add_argument("--media-base", type=str, default="http://localhost:8007")
     parser.add_argument("--prefixes", type=str, default=",".join([f"L{i:02d}" for i in range(1, 25)]),
                         help="Comma-separated prefixes to process (e.g. L01,L02... or ALL)")
@@ -139,8 +163,12 @@ def main():
     map_dir = Path(args.map_dir)
     out_dir = Path(args.out_dir)
 
+    if args.refresh_maps:
+        count = refresh_maps(map_dir, args.media_base, {p.strip() for p in args.refresh_maps.split(",")})
+        print(f"Refreshed {count} keyframe CSVs from {args.media_base}", flush=True)
+
     print("=" * 72, flush=True)
-    print(" AIC GPU Feature Extractor: Google SigLIP-SO400M (1152-dim)", flush=True)
+    print(" AIC GPU Feature Extractor", flush=True)
     print("=" * 72, flush=True)
     print(f" Computing Device: {device.upper()}", flush=True)
     if device == "cuda":
@@ -173,6 +201,7 @@ def main():
         device=device
     )
     model.eval()
+    model.text = None  # only the image tower runs here; frees VRAM
     print(f"✓ Model loaded successfully in {time.time() - load_start:.1f}s\n", flush=True)
 
     # Filter target videos (L01 through L24)
@@ -184,10 +213,13 @@ def main():
         if target_prefixes is None or prefix in target_prefixes:
             csv_files.append(csv_file)
 
+    if args.limit:
+        csv_files = csv_files[:args.limit]
     total_videos = len(csv_files)
     print(f"Found {total_videos} videos to extract for {args.prefixes}\n", flush=True)
 
     total_frames_extracted = 0
+    failed: list[str] = []
     start_total_time = time.time()
 
     for idx, csv_path in enumerate(csv_files, 1):
@@ -215,14 +247,18 @@ def main():
         elif status == "OK":
             print(f"[{pct:5.1f}%] [{idx:3d}/{total_videos}] ✓ {vid:<10} -> {frames:4d} frames ({elapsed:5.1f}s | {fps:5.1f} fps) - OK", flush=True)
         else:
+            failed.append(vid)
             print(f"[{pct:5.1f}%] [{idx:3d}/{total_videos}] ❌ {vid:<10} -> {status}", flush=True)
 
     total_time = time.time() - start_total_time
     print("=" * 72, flush=True)
     print(f" Extraction Completed in {total_time:.1f}s ({total_time / 60:.2f} min)", flush=True)
     print(f" Total Frames Encoded: {total_frames_extracted}", flush=True)
+    print(f" Failed Videos:        {len(failed)} {' '.join(failed)}", flush=True)
     print(f" Output Directory:     {out_dir.resolve()}", flush=True)
     print("=" * 72, flush=True)
+    if failed:
+        sys.exit("Rerun to retry the failed videos; main_ingest.py would leave them out of the index.")
 
 
 if __name__ == "__main__":

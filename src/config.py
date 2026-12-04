@@ -29,7 +29,7 @@ MEDIA_INFO_PATH   = INDEX_DIR / "media_info.json"
 INDEX_DIR.mkdir(parents=True, exist_ok=True)
 
 # ── Model Configuration (SigLIP-SO400M default, switchable via AIC_MODEL_TYPE) ──
-MODEL_TYPE = os.getenv("AIC_MODEL_TYPE", "siglip").lower()
+MODEL_TYPE = os.getenv("AIC_MODEL_TYPE", "siglip2").lower()
 
 if MODEL_TYPE == "siglip":
     CLIP_MODEL_NAME = "ViT-SO400M-14-SigLIP"
@@ -37,6 +37,14 @@ if MODEL_TYPE == "siglip":
     CLIP_DIM = 1152
     CLIP_FEATURES_DIR = DATA_DIR / "siglip-features-so400m"
     FAISS_INDEX_PATH  = INDEX_DIR / "faiss_siglip.index"
+elif MODEL_TYPE == "siglip2":
+    # 64-token text tower. Kept next to the SigLIP 1 index so either can be served.
+    CLIP_MODEL_NAME = os.getenv("AIC_SIGLIP2_MODEL", "ViT-SO400M-16-SigLIP2-384")
+    CLIP_PRETRAINED = "webli"
+    CLIP_DIM = 1152
+    CLIP_FEATURES_DIR = DATA_DIR / "siglip2-features"
+    FAISS_INDEX_PATH  = INDEX_DIR / "faiss_siglip2.index"
+    METADATA_PATH     = _env_path("AIC_METADATA_PATH", INDEX_DIR / "metadata_siglip2.parquet")
 else:
     CLIP_MODEL_NAME = "ViT-B-32-quickgelu"
     CLIP_PRETRAINED = "openai"
@@ -59,7 +67,9 @@ LLM_DEVICE = os.getenv("AIC_LLM_DEVICE", "cuda").lower()
 # ── OCR Text Search & Boosting Configuration ────────────────────────────────
 ENABLE_OCR_SEARCH = os.getenv("AIC_ENABLE_OCR_SEARCH", "true").lower() == "true"
 AUTO_OCR_EXTRACTION = os.getenv("AIC_AUTO_OCR_EXTRACTION", "false").lower() == "true"
-OCR_PARQUET_PATH = INDEX_DIR / "ocr_text.parquet"
+OCR_SOURCE_PATH = INDEX_DIR / "ocr_text.parquet"
+# The SigLIP 2 index re-samples L21-L24, so its OCR rows are re-keyed to the new frames.
+OCR_PARQUET_PATH = INDEX_DIR / ("ocr_text_siglip2.parquet" if MODEL_TYPE == "siglip2" else "ocr_text.parquet")
 OCR_BOOST_WEIGHT = float(os.getenv("AIC_OCR_BOOST_WEIGHT", "0.35"))
 # OCR was sampled every 4th keyframe, so a match also covers frames this many seconds away.
 OCR_MATCH_WINDOW = float(os.getenv("AIC_OCR_MATCH_WINDOW", "2.0"))
@@ -87,6 +97,16 @@ TEMPORAL_NEIGHBOR_MAX_COUNT = int(os.getenv("AIC_TEMPORAL_NEIGHBOR_MAX_COUNT", "
 TEMPORAL_LOCAL_VIDEO_BUDGET = int(os.getenv("AIC_TEMPORAL_LOCAL_VIDEO_BUDGET", "20"))
 TEMPORAL_LOCAL_FRAME_BUDGET = int(os.getenv("AIC_TEMPORAL_LOCAL_FRAME_BUDGET", "150"))
 TEMPORAL_LOCAL_R2_SCALE = float(os.getenv("AIC_TEMPORAL_LOCAL_R2_SCALE", "0.40"))
+
+# ── Segment scoring for several hints of one clip, and grouping of near-duplicate results ──
+# Defaults used when a request does not say; the UI checkboxes send both explicitly.
+SEGMENT_SCORING = os.getenv("AIC_SEGMENT_SCORING", "false").lower() == "true"
+GROUP_SEGMENTS = os.getenv("AIC_GROUP_SEGMENTS", "false").lower() == "true"
+SEGMENT_WINDOW_FORWARD = float(os.getenv("AIC_SEGMENT_WINDOW_FORWARD", "30"))  # seconds after hint 1
+SEGMENT_WINDOW_BACK = float(os.getenv("AIC_SEGMENT_WINDOW_BACK", "5"))
+SEGMENT_LATER_WEIGHT = float(os.getenv("AIC_SEGMENT_LATER_WEIGHT", "1.0"))
+SEGMENT_GROUP_GAP = float(os.getenv("AIC_SEGMENT_GROUP_GAP", "10"))  # seconds around a shown frame
+SEGMENT_MAX_PER_VIDEO = int(os.getenv("AIC_SEGMENT_MAX_PER_VIDEO", "3"))
 
 # Weights for mixed search (Image + Text)
 MIXED_IMAGE_WEIGHT = float(os.getenv("AIC_MIXED_IMAGE_WEIGHT", "0.5"))

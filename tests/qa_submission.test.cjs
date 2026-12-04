@@ -109,17 +109,25 @@ test('QA answers remain separate across videos and fullscreen; deletion/reset cl
   assert.equal(f.requests.length, 2); // No inherited answer after reset.
 });
 
-test('empty/non-numeric answers block the actual submit handler; zero and leading zeroes work', async () => {
+test('empty answers block the actual submit handler; text, zero, and leading zeroes work', async () => {
   const f = fixture(); f.pin('L01_V001', 0);
-  for (const value of ['', ' ', 'red', '1-2', '-1', '1.5']) {
+  for (const value of ['', '   ', '\n\t']) {
     f.context.answer = value;
     f.run('updateVqaInput(exportedImages[0].key, answer)');
     await f.run('submit_to_dres_v2()');
   }
   assert.equal(f.requests.length, 0);
-  f.run("updateVqaInput(exportedImages[0].key, '0')");
-  await f.run('submit_to_dres_v2()');
-  assert.equal(f.requests[0].body.answerSets[0].answers[0].text, '0-L01_V001-0');
+  for (const [index, [value, expected]] of [
+    ['0', '0-L01_V001-0'],
+    ['007', '007-L01_V001-0'],
+    ['  màu   xanh  ', 'màu xanh-L01_V001-0'],
+    ['Intel Core', 'Intel Core-L01_V001-0'],
+  ].entries()) {
+    f.context.answer = value;
+    f.run('updateVqaInput(exportedImages[0].key, answer)');
+    await f.run('submit_to_dres_v2()');
+    assert.equal(f.requests[index].body.answerSets[0].answers[0].text, expected);
+  }
 });
 
 test('KIS uses full timestamp precision and rejects legacy label-only or missing timestamps', async () => {

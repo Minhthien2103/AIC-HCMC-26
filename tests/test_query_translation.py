@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 import unittest
 
-from src.online_pipeline.query_translation import (
+from src.online_pipeline.query_translation import (looks_english,
     translation_messages, parse_translation, expansion_messages, parse_expansions,
     support_messages, parse_support_keywords,
 )
@@ -51,6 +51,7 @@ class TranslationTests(unittest.TestCase):
                     if isinstance(n, ast.ClassDef) and n.name == 'QueryExpander')
         scope = dict(translation_messages=translation_messages, parse_translation=parse_translation,
                      expansion_messages=expansion_messages, parse_expansions=parse_expansions,
+                     looks_english=looks_english,
                      logger=logging.getLogger('translation-test'))
         exec(compile('from __future__ import annotations\n' + ast.unparse(node), str(source), 'exec'), scope)
         expander = scope['QueryExpander'].__new__(scope['QueryExpander'])
@@ -69,6 +70,20 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(calls[1][-1]['content'], result[0])
         self.assertEqual(expander.expand('Con lân trắng'), result)
         self.assertEqual(len(calls), 2)
+
+        # English input skips the translation call: only the expansion prompt is generated.
+        calls.clear()
+        english = 'A white lion-dance costume jumps over the pole'
+        with self.assertLogs('translation-test', level='WARNING'):
+            self.assertEqual(expander.expand(english), [english])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], expansion_messages(english))
+
+    def test_looks_english_is_conservative(self):
+        for text in ('A white lion-dance costume jumps over the pole', 'two men wearing helmets', 'white lion dance'):
+            self.assertTrue(looks_english(text), text)
+        for text in ('Con lân màu trắng', 'con lan mau trang nhay qua cot', 'co the', 'lion'):
+            self.assertFalse(looks_english(text), text)
 
     def test_support_messages_are_isolated_from_siglip_and_mode_specific(self):
         trans_text = ' '.join(m['content'] for m in translation_messages('Con lân trắng'))

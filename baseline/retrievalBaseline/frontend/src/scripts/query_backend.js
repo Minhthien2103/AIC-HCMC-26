@@ -60,8 +60,10 @@ const performSearchMulti = debounce(async function (queries, ocrText = '', asrTe
   }
   const autoOcr = Boolean(options.autoOcr);
   const autoAsr = Boolean(options.autoAsr);
+  const segmentScoring = Boolean(options.segmentScoring);
+  const groupSegments = Boolean(options.groupSegments);
   const useCache = !asrText.trim() && !autoAsr;
-  const cacheKey = JSON.stringify([queries, ocrText, asrText, autoOcr, autoAsr]);
+  const cacheKey = JSON.stringify([queries, ocrText, asrText, autoOcr, autoAsr, segmentScoring, groupSegments]);
   showQueryPreparation(null);
   if (useCache && searchCache.has(cacheKey)) {
     data = searchCache.get(cacheKey);
@@ -83,6 +85,8 @@ const performSearchMulti = debounce(async function (queries, ocrText = '', asrTe
         asr_text: asrText,
         auto_ocr: autoOcr,
         auto_asr: autoAsr,
+        segment_scoring: segmentScoring,
+        group_segments: groupSegments,
         First_query: queries[0] || '',
         Next_query: queries[1] || '',
       }),
@@ -200,7 +204,11 @@ async function performSearchFromInputs() {
     return;
   }
 
-  performSearchMulti(queries, ocrText, asrText, { autoOcr, autoAsr });
+  performSearchMulti(queries, ocrText, asrText, {
+    autoOcr, autoAsr,
+    segmentScoring: Boolean(document.getElementById("segment-scoring")?.checked),
+    groupSegments: Boolean(document.getElementById("group-segments")?.checked),
+  });
 }
 
 window.performSearchFromInputs = performSearchFromInputs;
@@ -267,6 +275,15 @@ document.addEventListener?.("DOMContentLoaded", () => {
     const checkbox = document.getElementById(id);
     if (!checkbox) continue;
     try { checkbox.checked = localStorage.getItem(storageKey) === "true"; } catch {}
+    checkbox.addEventListener("change", () => {
+      try { localStorage.setItem(storageKey, String(Boolean(checkbox.checked))); } catch {}
+    });
+  }
+  // Ranking options start on; unticking one returns to the previous behaviour for comparison.
+  for (const [id, storageKey] of [["segment-scoring", "segmentScoring"], ["group-segments", "groupSegments"]]) {
+    const checkbox = document.getElementById(id);
+    if (!checkbox) continue;
+    try { checkbox.checked = localStorage.getItem(storageKey) !== "false"; } catch {}
     checkbox.addEventListener("change", () => {
       try { localStorage.setItem(storageKey, String(Boolean(checkbox.checked))); } catch {}
     });

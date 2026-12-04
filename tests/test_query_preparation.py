@@ -76,6 +76,18 @@ class QueryPreparationTests(unittest.TestCase):
         ])
         self.assertTrue(all(count_tokens(c) <= 12 for c in chunks))
 
+    def test_word_split_is_balanced_and_weighted_by_length(self):
+        count_tokens = lambda value: len(value.split()) + 2
+        text = "The lion-dance costume shakes its head and turns to look at the camera"
+        chunks = split_for_encoder(text, count_tokens, 14)
+        self.assertEqual(chunks, ["The lion-dance costume shakes its head and", "turns to look at the camera"])
+        encoder = SimpleNamespace(text_context_length=8, text_token_count=count_tokens)
+        plan = {"input": "x", "source": "local_llm", "english": ["In the group, only one person wears glasses"], "warnings": []}
+        output = prepare_chunks(plan, encoder, [0.7])
+        self.assertEqual(output["chunks"], ["In the group,", "only one person wears glasses"])
+        self.assertAlmostEqual(sum(output["weights"]), 0.7)
+        self.assertLess(output["weights"][0], output["weights"][1])
+
     def test_token_counter_uses_unpadded_untruncated_encoding(self):
         tree = ast.parse((Path(__file__).resolve().parents[1] / 'src/online_pipeline/query_encoder.py').read_text())
         node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'text_token_count')

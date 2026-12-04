@@ -2,7 +2,7 @@ import logging
 from typing import List
 import torch
 from src.online_pipeline.query_translation import (translation_messages, parse_translation,
-                                                    expansion_messages, parse_expansions,
+                                                    expansion_messages, parse_expansions, looks_english,
                                                     support_messages, parse_support_keywords)
 
 logger = logging.getLogger(__name__)
@@ -93,7 +93,9 @@ class QueryExpander:
             return self.cache[clean_q]
 
         primary = None
-        if self.model is not None and self.tokenizer is not None:
+        if self.model is not None and self.tokenizer is not None and looks_english(clean_q):
+            primary = clean_q  # Already English: one SLM call (expansion) instead of two.
+        elif self.model is not None and self.tokenizer is not None:
             try:
                 primary = parse_translation(self._generate(translation_messages(clean_q)), clean_q)
             except Exception as exc:

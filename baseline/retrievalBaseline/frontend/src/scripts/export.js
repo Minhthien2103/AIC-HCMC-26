@@ -153,12 +153,10 @@ function createPinnedElement(img, index, fullscreen = false) {
   if (['qa', 'vqa', 'kis-qa'].includes(activeTask)) {
     const input = document.createElement('input');
     input.type = 'text';
-    input.inputMode = 'numeric';
-    input.pattern = '[0-9]+';
     input.className = 'vqa-input';
     input.dataset.frameKey = img.key;
     input.value = vqaInputs[img.key] ?? '';
-    input.placeholder = 'Nhập đáp án QA (chỉ chữ số)...';
+    input.placeholder = 'Nhập đáp án QA (chữ hoặc số)...';
     input.setAttribute('aria-label', `Đáp án QA cho ${img.videoId}, ${img.timeSeconds} giây`);
     input.style.width = '100%';
     input.style.boxSizing = 'border-box';

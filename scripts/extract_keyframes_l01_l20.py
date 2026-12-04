@@ -48,8 +48,17 @@ def get_target_videos(videos_dirs: list[Path], target_prefixes: set[str]) -> lis
     return sorted(found.values(), key=lambda p: p.stem)
 
 
-def process_video(args: tuple[Path, Path, Path, float]) -> tuple[str, int, float, str]:
-    video_path, keyframes_base_dir, map_base_dir, sample_fps = args
+def is_dense(csv_path: Path, sample_fps: float) -> bool:
+    """True when the CSV already holds about `sample_fps` rows per second of video."""
+    with open(csv_path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    if len(rows) < 2:
+        return bool(rows)
+    return float(rows[-1]["pts_time"]) / (len(rows) - 1) <= 1.5 / sample_fps
+
+
+def process_video(args: tuple[Path, Path, Path, float, Path | None]) -> tuple[str, int, float, str]:
+    video_path, keyframes_base_dir, map_base_dir, sample_fps, backup_dir = args
     video_id = video_path.stem
     start_t = time.time()
 
@@ -60,8 +69,17 @@ def process_video(args: tuple[Path, Path, Path, float]) -> tuple[str, int, float
         # Check if already completed (resumable)
         if csv_path.is_file() and video_out_dir.is_dir():
             jpg_count = len(list(video_out_dir.glob("*.jpg")))
-            if jpg_count > 0:
+            if jpg_count > 0 and (backup_dir is None or is_dense(csv_path, sample_fps)):
                 return video_id, jpg_count, time.time() - start_t, "Already extracted (skipped)"
+            if jpg_count > 0:
+                # Sparse organiser keyframes: move them aside (never deleted), then re-extract.
+                old_frames = backup_dir / "keyframes" / video_id
+                if old_frames.exists():
+                    return video_id, 0, time.time() - start_t, f"Backup {old_frames} already exists; resolve by hand"
+                old_frames.parent.mkdir(parents=True, exist_ok=True)
+                (backup_dir / "map-keyframes").mkdir(parents=True, exist_ok=True)
+                video_out_dir.rename(old_frames)
+                csv_path.rename(backup_dir / "map-keyframes" / csv_path.name)
 
         video_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -136,10 +154,15 @@ def main():
                         help="Number of CPU worker processes")
     parser.add_argument("--out-keyframes", type=str, default="/home/team12/aic-data/keyframes")
     parser.add_argument("--out-map", type=str, default="/home/team12/aic-data/map-keyframes")
+    parser.add_argument("--prefixes", type=str, default=",".join(f"L{i:02d}" for i in range(1, 21)),
+                        help="Comma-separated groups to extract (default: L01..L20)")
+    parser.add_argument("--replace-sparse", type=str, default="",
+                        help="Backup directory: videos whose existing keyframes are sparser than --fps "
+                             "are moved there and re-extracted (use for L21-L24)")
     args = parser.parse_args()
 
-    # Prefixes L01 to L20
-    target_prefixes = {f"L{i:02d}" for i in range(1, 21)}
+    target_prefixes = {p.strip().upper() for p in args.prefixes.split(",") if p.strip()}
+    backup_dir = Path(args.replace_sparse).expanduser() if args.replace_sparse else None
 
     search_dirs = [
         Path("/home/team12/aic-data/videos"),
@@ -157,7 +180,7 @@ def main():
     print("=" * 68, flush=True)
     print(" AIC Pipeline: Automated L01-L20 Keyframe & Map Extractor", flush=True)
     print("=" * 68, flush=True)
-    print(f" Target Groups:    L01 through L20 ({len(target_prefixes)} groups)", flush=True)
+    print(f" Target Groups:    {','.join(sorted(target_prefixes))}", flush=True)
     print(f" Total Videos:     {len(videos)}", flush=True)
     print(f" Sampling Rate:    {args.fps} keyframe per second (1 FPS)", flush=True)
     print(f" CPU Workers:      {args.workers}", flush=True)
@@ -166,10 +189,10 @@ def main():
     print("=" * 68, flush=True)
 
     if not videos:
-        print("[ERROR] No L01-L20 videos found in search directories!", flush=True)
+        print("[ERROR] No matching videos found in search directories!", flush=True)
         sys.exit(1)
 
-    tasks = [(p, kf_dir, map_dir, args.fps) for p in videos]
+    tasks = [(p, kf_dir, map_dir, args.fps, backup_dir) for p in videos]
 
     t0 = time.time()
     success_count = 0

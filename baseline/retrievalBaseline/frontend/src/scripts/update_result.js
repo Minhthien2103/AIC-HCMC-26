@@ -72,12 +72,18 @@ function createImageDiv(result, index) {
     ? `<div class="vlm-score-badge" style="position:absolute; top:4px; right:4px; background:#4f46e5; color:#fff; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; z-index:10; box-shadow:0 2px 6px rgba(0,0,0,0.4);" title="Điểm VLM AI: ${result.entity.vlm_score}">🤖 ${(result.entity.vlm_score * 10).toFixed(0)}/10</div>`
     : '';
 
+  const segmentSize = Number(result.entity.segment_size) || 0;
+  const segmentBadge = segmentSize > 1
+    ? `<div class="segment-size-badge" style="position:absolute; bottom:22px; right:4px; background:#0f766e; color:#fff; font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; z-index:10;" title="Đại diện cho ${segmentSize} frame gần nhau (${Number(result.entity.segment_start).toFixed(0)}–${Number(result.entity.segment_end).toFixed(0)} giây); các frame còn lại nằm ở cuối danh sách">×${segmentSize}</div>`
+    : '';
+
   const div = document.createElement('div');
   div.className = 'img-dis';
   div.style.position = 'relative';
   div.innerHTML = `
     ${ocrBadge}
     ${vlmBadge}
+    ${segmentBadge}
     <img alt="" class="result" decoding="async" height="100px" id="${index}" data-src="${imgUrl}">
     <div class="infor" title="Click trái: xem video | Chuột phải: xem timeline">${frameInfo}</div>
     <div name="similarity_search" class="similarity_search similarity-search-badge" title="Tìm ảnh tương đồng (Similarity Search)">⚡ Tương đồng</div>

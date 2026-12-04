@@ -44,6 +44,7 @@ from src import config
 from src.online_pipeline.score_fusion import (
     weighted_rrf, normalized_score, temporal_neighborhood_boost, score_local_video_frames,
 )
+from src.online_pipeline.segment_search import event_scores, segment_totals, top_indices, group_by_segment
 from src.online_pipeline.query_encoder import QueryEncoder
 from src.online_pipeline.query_expander import QueryExpander
 from src.online_pipeline.query_preparation import QueryPreparationError, prepare_english, prepare_chunks
@@ -188,19 +189,23 @@ class SearchService:
         else:
             self.text_search = None
 
-        # Initialize VLM Reranker (Single model selected by user or config)
-        chosen_vlm = resolve_vlm_model(vlm_model or getattr(config, "VLM_MODEL_ID", "Qwen/Qwen2.5-VL-3B-Instruct"))
-        try:
-            self.vlm_reranker = VLMReranker(
-                model_id=chosen_vlm,
-                device=self.device,
-                media_base="http://localhost:8007",
-                load_mode="4bit"
-            )
-            logger.info(f"Using VLM Reranker: {chosen_vlm}")
-        except Exception as e:
-            logger.warning(f"Could not initialize VLMReranker: {e}")
-            self.vlm_reranker = None
+        # VLM reranking is opt-in (--vlm or AIC_ENABLE_VLM_RERANK=true); otherwise a stray
+        # rerank request must not load a second model onto the GPU mid-session.
+        self.vlm_reranker = None
+        if vlm_model or getattr(config, "ENABLE_VLM_RERANK", False):
+            chosen_vlm = resolve_vlm_model(vlm_model or getattr(config, "VLM_MODEL_ID", "Qwen/Qwen2.5-VL-3B-Instruct"))
+            try:
+                self.vlm_reranker = VLMReranker(
+                    model_id=chosen_vlm,
+                    device=self.device,
+                    media_base="http://localhost:8007",
+                    load_mode="4bit"
+                )
+                logger.info(f"Using VLM Reranker: {chosen_vlm}")
+            except Exception as e:
+                logger.warning(f"Could not initialize VLMReranker: {e}")
+        else:
+            logger.info("VLM Reranker disabled (pass --vlm or set AIC_ENABLE_VLM_RERANK=true to enable).")
 
         # Cache of latest results for pagination
         self.last_results: List[Dict[str, Any]] = []
@@ -516,11 +521,47 @@ class SearchService:
             boosted = self.apply_ocr_boost(boosted, "", ocr_text)
         return self.format_results(boosted, limit=top_k)
 
+    def process_segment_query(self, queries: List[str], top_k: int = 1000, ocr_text: str = "") -> Optional[List[Dict[str, Any]]]:
+        """Rank frames of hint 1 by how well the later hints appear shortly after them.
+
+        Scores every frame for every hint (no top-K cut). Returns None when the index
+        cannot be scored densely, so the caller keeps the chained search.
+        """
+        dense = self.retriever.dense_view()
+        if dense is None:
+            return None
+        _, video_codes, times = dense
+        vectors, weights = [], []
+        for query in queries:
+            vecs, variations = self.encode_query_variants(query)
+            if not variations:
+                return None
+            vectors.append(vecs)
+            weights.append(self.query_preparations[query.strip()]["weights"])
+        scores = self.retriever.dense_scores(np.concatenate(vectors))
+        events, start = [], 0
+        for vecs, branch_weights in zip(vectors, weights):
+            events.append(event_scores(scores[start:start + len(vecs)], branch_weights))
+            start += len(vecs)
+        total = segment_totals(events, video_codes, times,
+                               forward=config.SEGMENT_WINDOW_FORWARD, back=config.SEGMENT_WINDOW_BACK,
+                               later_weight=config.SEGMENT_LATER_WEIGHT)
+        best = top_indices(total, top_k)
+        rows = self.retriever.meta_df[best.tolist()].to_dicts()
+        k = config.RRF_RANK_CONSTANT
+        for rank, (row, index) in enumerate(zip(rows, best), 1):
+            # Same rank-based 0–1 scale as single-query search, so OCR/ASR boosts weigh the same.
+            row.update(score=(k + 1) / (k + rank), score_space="unit", segment_score=float(total[index]))
+        if ocr_text.strip():
+            rows = self.apply_ocr_boost(rows, "", ocr_text)
+        return self.format_results(rows, limit=top_k)
+
     def process_multi_event_query(
         self,
         queries: List[str],
         top_k: int = 1000,
-        ocr_text: str = ""
+        ocr_text: str = "",
+        segment_scoring: bool = False,
     ) -> List[Dict[str, Any]]:
         """Execute single or sequential temporal search across arbitrary N events (TRAKE)."""
         clean_queries = [q.strip() for q in queries if q and q.strip()]
@@ -529,6 +570,11 @@ class SearchService:
 
         if len(clean_queries) == 1:
             return self._retrieve_single_query(clean_queries[0], top_k=top_k, ocr_text=ocr_text)
+
+        if segment_scoring:
+            results = self.process_segment_query(clean_queries, top_k=top_k, ocr_text=ocr_text)
+            if results is not None:
+                return results
 
         if len(clean_queries) == 2:
             return self.process_temporal_query(clean_queries[0], clean_queries[1], top_k=top_k, ocr_text=ocr_text)
@@ -842,10 +888,14 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
             auto_asr = bool(data.get("auto_asr", False))
 
             support = resolve_support_inputs(service, format_support_query(queries), ocr_text, asr_text, auto_ocr, auto_asr)
-            results = service.process_multi_event_query(queries, ocr_text=support["effective_ocr"])
+            segment_scoring = bool(data.get("segment_scoring", config.SEGMENT_SCORING))
+            results = service.process_multi_event_query(
+                queries, ocr_text=support["effective_ocr"], segment_scoring=segment_scoring)
             results, asr_warning, asr_notice = apply_asr_with_mode(
                 service, results, support["effective_asr"], support["asr_mode"]
             )
+            if bool(data.get("group_segments", config.GROUP_SEGMENTS)):
+                results = group_by_segment(results, config.SEGMENT_GROUP_GAP, config.SEGMENT_MAX_PER_VIDEO)
 
             # Optional VLM Reranking on Top-K if requested
             if (data.get("vlm_rerank", False) or getattr(config, "ENABLE_VLM_RERANK", False)) and service.vlm_reranker is not None:
@@ -1159,11 +1209,11 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8006, help="Port (default: 8006)")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload")
     parser.add_argument("--llm", type=str, default=None, help="SLM: '4b' (Qwen3-4B-Instruct-2507), '3b' (Qwen2.5-3B), hoặc model ID. Mặc định theo AIC_LLM_MODEL/config (4B-Instruct).")
-    parser.add_argument("--vlm", type=str, default="3b", help="Chọn mô hình VLM: '3b' (Qwen2.5-VL-3B), '2b' (Qwen2-VL-2B), '7b'. Mặc định: '3b'")
+    parser.add_argument("--vlm", type=str, default=None, help="Bật VLM rerank với mô hình: '3b' (Qwen2.5-VL-3B), '2b' (Qwen2-VL-2B), '7b'. Mặc định: tắt.")
     args = parser.parse_args()
 
     chosen_llm = resolve_llm_model(args.llm)
-    chosen_vlm = resolve_vlm_model(args.vlm)
+    chosen_vlm = resolve_vlm_model(args.vlm) if args.vlm else None
 
     # Initialize app EXACTLY ONCE with the requested models
     app = create_app(llm_model=chosen_llm, vlm_model=chosen_vlm)

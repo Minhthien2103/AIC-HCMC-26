@@ -373,7 +373,7 @@ async function submit_to_dres_v2(directFrame = null) {
         return;
     }
     if (directFrame && ['qa', 'vqa', 'kis-qa'].includes(currentTask)) {
-        const answer = prompt('Nhập đáp án KIS-QA (chỉ chữ số):', vqaInputs[selectedFrame.key] || '');
+        const answer = prompt('Nhập đáp án KIS-QA (chữ hoặc số):', vqaInputs[selectedFrame.key] || '');
         if (answer === null) return;
         vqaInputs[selectedFrame.key] = answer;
     }

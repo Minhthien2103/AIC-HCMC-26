@@ -57,9 +57,9 @@ function frameFromImage(img) {
 }
 
 function validateQaAnswer(value) {
-  const answer = String(value ?? '').trim();
-  if (!/^[0-9]+$/.test(answer)) throw new Error('Đáp án QA phải là chuỗi chữ số 0–9 và không được để trống.');
-  return answer; // Preserve leading zeroes, e.g. 007.
+  const answer = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!answer) throw new Error('Đáp án QA không được để trống.');
+  return answer; // Preserve text answers and leading zeroes, e.g. "màu xanh" or "007".
 }
 
 function dresMediaName(videoId, addMp4 = false) {

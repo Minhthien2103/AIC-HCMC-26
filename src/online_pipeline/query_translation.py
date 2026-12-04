@@ -32,6 +32,26 @@ def translation_messages(query):
     return [{'role': 'system', 'content': system}, {'role': 'user', 'content': 'Source text (translate INTO ENGLISH):\n' + query}]
 
 
+_ENGLISH_STRONG = frozenset((
+    'is are of and with wearing holding standing sitting walking his her their people person woman '
+    'while from there who white black red blue green yellow').split())
+_ENGLISH_WEAK = frozenset('the a an in on at to man men two three'.split())
+
+
+def looks_english(query):
+    """True only for plain-ASCII text with clear English words, so it can skip the translation call.
+
+    Vietnamese typed without diacritics shares short words such as "the", "a", "to";
+    those count only in pairs. Anything uncertain still goes through the translator.
+    """
+    if not query.isascii():
+        return False
+    words = re.findall(r"[a-z]+", query.lower())
+    strong = sum(word in _ENGLISH_STRONG for word in words)
+    weak = sum(word in _ENGLISH_WEAK for word in words)
+    return strong >= 1 or weak >= 2
+
+
 def parse_json_output(text):
     text = text.strip()
     if text.startswith('```'):
@@ -73,9 +93,9 @@ def expansion_messages(primary):
         {'role': 'system', 'content': (
             'Given an English video-frame search query, produce two complementary visual search phrases '
             'to help a vision-language encoder (SigLIP) retrieve the exact shot.\n'
-            '- "paraphrase1": A concise, direct core-scene phrase (<= 22 words) focusing on WHO is doing WHAT '
+            '- "paraphrase1": A concise, direct core-scene phrase (AT MOST 10 words) focusing on WHO is doing WHAT '
             '(main subjects, core action/pose, count, spatial relation, and critical negation), stripping filler words.\n'
-            '- "paraphrase2": A concise phrase listing distinctive visual cues present in the query '
+            '- "paraphrase2": A phrase of AT MOST 10 words listing the most distinctive visual cues present in the query '
             '(clothing colors, held objects, vehicles, props, setting/background, visible text/numbers).\n'
             'Strict rules: Preserve EVERY subject, color, count, negation and relationship. '
             'NEVER invent new objects, colors, gender, locations or actions. Do NOT alter proper names or cultural terms. '

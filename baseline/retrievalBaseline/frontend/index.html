@@ -313,6 +313,16 @@
             </div>
             <small id="asr-help">Nhập tay luôn ưu tiên; bỏ trống + tick SLM để máy tự suy lời thoại. Để trống mô tả, chỉ nhập ô này để tìm theo lời thoại.</small>
           </div>
+          <div class="support-input-row" style="gap: 8px; flex-wrap: wrap;">
+            <label class="support-slm-toggle" title="Từ 2 mô tả trở lên: chấm mọi frame của mô tả 1 theo việc các mô tả sau xuất hiện trong ~30 giây kế tiếp, không cắt top-K. Bỏ tick để dùng cách ghép chuỗi cũ.">
+              <input type="checkbox" id="segment-scoring" checked>
+              <span>Chấm theo đoạn</span>
+            </label>
+            <label class="support-slm-toggle" title="Mỗi khoảnh khắc (±10 giây) chỉ hiện 1 frame đại diện, tối đa 3 đoạn mỗi video; frame trùng dồn xuống cuối danh sách.">
+              <input type="checkbox" id="group-segments" checked>
+              <span>Gộp đoạn</span>
+            </label>
+          </div>
           <div class="button-group">
             <button type="button" id="search-button" class="main-search-btn"><i class="fa fa-search"></i> Tìm kiếm (Enter)</button>
             <button type="button" id="filter-button" class="main-filter-btn"><i class="fa fa-filter"></i> Lọc Object</button>
@@ -638,25 +648,25 @@
     </div>
 
     <script src="src/scripts/config.js?v=6"></script>
-    <script src="src/scripts/frame_metadata.js?v=2"></script>
+    <script src="src/scripts/frame_metadata.js?v=3"></script>
     <script src="src/scripts/filter_get_infor.js?v=3"></script>
     <script src="src/scripts/short_cut.js?v=3"></script>
     <script src="src/scripts/preview.js?v=8"></script>
     <script src="src/scripts/web_socket.js?v=6"></script>
     <script src="src/websocket/multi_combined_search.js?v=3"></script>
     <script src="src/scripts/start_ui.js?v=3"></script>
-    <script src="src/scripts/update_result.js?v=11"></script>
+    <script src="src/scripts/update_result.js?v=12"></script>
     <script src="src/scripts/dice.js?v=3"></script>
     <script src="src/scripts/show_video.js?v=6"></script>
     <script src="src/scripts/show_videoframe.js?v=8"></script>
-    <script src="src/scripts/export.js?v=9"></script>
+    <script src="src/scripts/export.js?v=10"></script>
     <script src="src/scripts/group_search.js?v=3"></script>
     <script src="src/scripts/left_panel.js?v=5"></script>
     <script src="src/scripts/queries_history.js?v=3"></script>
     <script src="src/scripts/object_list.js?v=3"></script>
     <script src="src/scripts/pagnition.js?v=11"></script>
-    <script src="src/scripts/submit_dres.js?v=11"></script>
-    <script src="src/scripts/query_backend.js?v=12"></script>
+    <script src="src/scripts/submit_dres.js?v=12"></script>
+    <script src="src/scripts/query_backend.js?v=13"></script>
   </body>
 </html>
 

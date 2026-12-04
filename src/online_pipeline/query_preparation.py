@@ -48,10 +48,12 @@ def _split_oversized_piece(piece, count_tokens, limit):
     clauses = [part.strip() for part in _CLAUSE_BOUNDARY_RE.split(piece) if part.strip()]
     if len(clauses) > 1:
         return [sub for clause in clauses for sub in _split_oversized_piece(clause, count_tokens, limit)]
-    chunks, current = [], ""
-    for word in piece.split():
+    words = piece.split()
+    for word in words:
         if count_tokens(word) > limit:
             raise QueryPreparationError("Một từ trong truy vấn vượt giới hạn model. Hãy rút gọn từ đó.")
+    chunks, current = [], ""
+    for word in words:
         candidate = f"{current} {word}".strip()
         if current and count_tokens(candidate) > limit:
             chunks.append(current)
@@ -60,6 +62,12 @@ def _split_oversized_piece(piece, count_tokens, limit):
             current = candidate
     if current:
         chunks.append(current)
+    # Greedy filling leaves a tail such as "camera" that would rank frames on its own;
+    # spread the words evenly over the same number of chunks when that still fits.
+    size = -(-len(words) // len(chunks))
+    even = [" ".join(words[i:i + size]) for i in range(0, len(words), size)]
+    if len(even) == len(chunks) and all(count_tokens(chunk) <= limit for chunk in even):
+        return even
     return chunks
 
 
@@ -92,7 +100,9 @@ def prepare_chunks(plan, encoder, branch_weights):
         if index == 0:
             primary_chunks = len(parts)
         chunks.extend(parts)
-        weights.extend([float(branch_weights[index]) / len(parts)] * len(parts))
+        # A short fragment ("In the group,") carries less of the query than a full clause.
+        sizes = [max(1, encoder.text_token_count(part)) for part in parts]
+        weights.extend(float(branch_weights[index]) * size / sum(sizes) for size in sizes)
     warnings = list(plan["warnings"])
     if len(chunks) > len(plan["english"]):
         warnings.append("Mô tả dài đã được chia thành nhiều đoạn để giữ cả chi tiết cuối câu.")

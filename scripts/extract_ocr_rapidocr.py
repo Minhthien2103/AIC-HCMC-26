@@ -764,7 +764,7 @@ def main():
     parser.add_argument("--limit-videos", type=int, default=0, help="Process at most N uncached videos (0 = unlimited)")
     parser.add_argument("--max-hours", type=float, default=0.0, help="Stop gracefully after N hours (0 = unlimited)")
     parser.add_argument("--cache-dir", type=Path, default=config.DATA_DIR / "ocr_cache_v2", help="Per-video checkpoint JSON directory")
-    parser.add_argument("--output", type=Path, default=config.INDEX_DIR / "ocr_text.parquet", help="Compiled output Parquet path")
+    parser.add_argument("--output", type=Path, default=config.OCR_PARQUET_PATH, help="Compiled output Parquet path")
     parser.add_argument("--cpu", action="store_true", help="Force CPU execution instead of CUDA")
     parser.add_argument("--overwrite", action="store_true", help="Ignore existing video checkpoints")
     parser.add_argument("--compile-only", action="store_true", help="Compile existing checkpoints into Parquet and exit")
@@ -800,9 +800,8 @@ def main():
 
     siglip_index = None
     if args.static_mode == "siglip":
-        siglip_index_path = config.INDEX_DIR / "faiss_siglip.index"
-        if not siglip_index_path.is_file():
-            siglip_index_path = getattr(config, "FAISS_INDEX_PATH", siglip_index_path)
+        # Must be the index whose rows match config.METADATA_PATH (faiss_idx is looked up in it).
+        siglip_index_path = config.FAISS_INDEX_PATH
         if siglip_index_path.is_file():
             print(f"Loading local SigLIP index for zero-network static dedup: {siglip_index_path} ...")
             siglip_index = load_siglip_index(siglip_index_path)

@@ -89,6 +89,38 @@ class RetrievalEngine:
         return results
 
 
+    def dense_view(self):
+        """(vectors, video_codes, times) for scoring every frame, or None when unsupported.
+
+        The vectors are a zero-copy view of a flat index. Rows must keep each video's
+        keyframes adjacent and in time order, as metadata_loader writes them.
+        """
+        if getattr(self, "_dense", None) is None:
+            self._dense = False
+            try:
+                self.require_loaded()
+                vectors = faiss.rev_swig_ptr(self.index.get_xb(), self.index.ntotal * self.index.d)
+                vectors = vectors.reshape(self.index.ntotal, self.index.d)
+                codes = self.meta_df["video_id"].cast(pl.Categorical).to_physical().to_numpy()
+                times = self.meta_df["pts_time"].cast(pl.Float32).to_numpy()
+                same = codes[1:] == codes[:-1]
+                ordered = bool((times[1:][same] >= times[:-1][same]).all())
+                contiguous = int((~same).sum()) + 1 == self.meta_df["video_id"].n_unique()
+                if ordered and contiguous:
+                    self._dense = (vectors, codes, times)
+                else:
+                    print("    Segment scoring disabled: metadata rows are not grouped by video and time")
+            except Exception as e:
+                print(f"    Segment scoring disabled: {e}")
+        return self._dense or None
+
+    def dense_scores(self, query_vectors: np.ndarray) -> np.ndarray:
+        """Inner product of every query vector with every frame: shape (queries, frames)."""
+        vectors = self.dense_view()[0]
+        queries = np.asarray(query_vectors, dtype="float32").reshape(-1, self.index.d)
+        return np.ascontiguousarray((vectors @ queries.T).T)
+
+
     def search_in_video(self, query_vector: np.ndarray, video_id: str, top_k: int = 5) -> list[dict]:
         ranked = self.search_in_video_batch(query_vector, video_id=video_id, top_k=top_k)
         return ranked[0] if ranked else []
