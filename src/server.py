@@ -42,7 +42,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from src import config
 from src.online_pipeline.score_fusion import (
-    weighted_rrf, normalized_score, temporal_neighborhood_boost, score_local_video_frames,
+    weighted_rrf, normalized_score, temporal_neighborhood_boost,
 )
 from src.online_pipeline.segment_search import event_scores, segment_totals, top_indices, group_by_segment
 from src.online_pipeline.query_encoder import QueryEncoder
@@ -413,119 +413,11 @@ class SearchService:
             row["ocr_match"] = row["keyword"]
         return self.format_results(results, limit=top_k), ""
 
-    def _populate_missing_temporal_r2(
-        self,
-        r1: List[Dict[str, Any]],
-        r2_by_vid: Dict[str, List[Dict[str, Any]]],
-        second_query: str,
-        max_gap_seconds: float,
-    ) -> None:
-        """Search Event 2 inside top Event 1 videos that missed global top-K."""
-        search_in_video_batch = getattr(self.retriever, "search_in_video_batch", None)
-        encode_variants = getattr(self, "encode_query_variants", None)
-        if not callable(search_in_video_batch) or not callable(encode_variants):
-            return
-        video_budget = max(0, int(getattr(config, "TEMPORAL_LOCAL_VIDEO_BUDGET", 40)))
-        if video_budget == 0:
-            return
-
-        r1_times_by_vid: Dict[str, List[float]] = {}
-        candidate_vids: List[str] = []
-        for item in r1:
-            vid = item.get("video_id", "")
-            if not vid:
-                continue
-            if vid not in r1_times_by_vid:
-                if len(candidate_vids) >= video_budget:
-                    continue
-                r1_times_by_vid[vid] = []
-                candidate_vids.append(vid)
-            r1_times_by_vid[vid].append(float(item.get("pts_time") or 0.0))
-
-        missing_vids = [
-            vid for vid in candidate_vids
-            if not any(
-                0 < float(target.get("pts_time") or 0.0) - t1 <= max_gap_seconds
-                for t1 in r1_times_by_vid[vid]
-                for target in r2_by_vid.get(vid, ())
-            )
-        ]
-        if not missing_vids:
-            return
-
-        vecs2, variations = encode_variants(second_query)
-        if not variations:
-            return
-        weights2 = getattr(self, "query_preparations", {}).get(second_query.strip(), {}).get("weights")
-        if not weights2:
-            weights2 = getattr(config, "EXPANSION_WEIGHTS", [1.0])
-        frame_budget = max(1, int(getattr(config, "TEMPORAL_LOCAL_FRAME_BUDGET", 1000)))
-        local_scale = float(getattr(config, "TEMPORAL_LOCAL_R2_SCALE", 0.40))
-
-        for vid in missing_vids:
-            per_variant = search_in_video_batch(vecs2, video_id=vid, top_k=frame_budget)
-            scored = score_local_video_frames(per_variant, weights2, scale=local_scale)
-            if scored:
-                r2_by_vid.setdefault(vid, []).extend(scored)
-
-    def process_temporal_query(
-        self,
-        first_query: str,
-        second_query: str = "",
-        top_k: int = 1000,
-        ocr_text: str = ""
-    ) -> List[Dict[str, Any]]:
-        """Execute single or sequential temporal search with proximity boosting."""
-        if not second_query.strip():
-            return self._retrieve_single_query(first_query, top_k=top_k, ocr_text=ocr_text)
-
-        # Temporal Query: expand and encode both events
-        r1 = self.retrieve_text(first_query, top_k=max(top_k * 2, 2000))
-        r2 = self.retrieve_text(second_query, top_k=max(top_k * 2, 2000))
-
-        # Group second query candidates by video_id
-        r2_by_vid: Dict[str, List[Dict[str, Any]]] = {}
-        for item in r2:
-            vid = item.get("video_id", "")
-            r2_by_vid.setdefault(vid, []).append(item)
-
-        # Score boost for chronological temporal proximity (event 2 follows event 1 in same video)
-        MAX_GAP_SECONDS = 50.0  # seconds, because videos are 25, 26 or 30 fps
-
-        # Rescue r1 candidate videos that missed global r2 top-K via local in-video search.
-        self._populate_missing_temporal_r2(r1, r2_by_vid, second_query, MAX_GAP_SECONDS)
-
-        boosted: List[Dict[str, Any]] = []
-
-        for item in r1:
-            item_copy = dict(item)
-            vid = item_copy.get("video_id", "")
-            time1 = float(item_copy.get("pts_time") or 0.0)
-            base_score = float(item_copy.get("score", 0.0))
-
-            max_boost = 0.0
-            if vid in r2_by_vid:
-                for target in r2_by_vid[vid]:
-                    gap = float(target.get("pts_time") or 0.0) - time1
-                    if 0 < gap <= MAX_GAP_SECONDS:
-                        target_score = float(target.get("score", 0.0))
-                        boost = target_score * (MAX_GAP_SECONDS - gap) / MAX_GAP_SECONDS
-                        if boost > max_boost:
-                            max_boost = boost
-
-            item_copy["score"] = (base_score + max_boost) / 2.0
-            boosted.append(item_copy)
-
-        boosted.sort(key=lambda x: -float(x.get("score", 0.0)))
-        if ocr_text.strip():
-            boosted = self.apply_ocr_boost(boosted, "", ocr_text)
-        return self.format_results(boosted, limit=top_k)
-
     def process_segment_query(self, queries: List[str], top_k: int = 1000, ocr_text: str = "") -> Optional[List[Dict[str, Any]]]:
         """Rank frames of hint 1 by how well the later hints appear shortly after them.
 
         Scores every frame for every hint (no top-K cut). Returns None when the index
-        cannot be scored densely, so the caller keeps the chained search.
+        cannot be scored densely or a hint is empty.
         """
         dense = self.retriever.dense_view()
         if dense is None:
@@ -556,87 +448,17 @@ class SearchService:
             rows = self.apply_ocr_boost(rows, "", ocr_text)
         return self.format_results(rows, limit=top_k)
 
-    def process_multi_event_query(
-        self,
-        queries: List[str],
-        top_k: int = 1000,
-        ocr_text: str = "",
-        segment_scoring: bool = False,
-    ) -> List[Dict[str, Any]]:
-        """Execute single or sequential temporal search across arbitrary N events (TRAKE)."""
+    def process_multi_event_query(self, queries: List[str], top_k: int = 1000, ocr_text: str = "") -> List[Dict[str, Any]]:
+        """One hint: plain retrieval. Several hints of one clip, in order: segment scoring."""
         clean_queries = [q.strip() for q in queries if q and q.strip()]
         if not clean_queries:
             return []
-
         if len(clean_queries) == 1:
             return self._retrieve_single_query(clean_queries[0], top_k=top_k, ocr_text=ocr_text)
-
-        if segment_scoring:
-            results = self.process_segment_query(clean_queries, top_k=top_k, ocr_text=ocr_text)
-            if results is not None:
-                return results
-
-        if len(clean_queries) == 2:
-            return self.process_temporal_query(clean_queries[0], clean_queries[1], top_k=top_k, ocr_text=ocr_text)
-
-        # For N >= 3 events (TRAKE chained temporal matching)
-        event_results = []
-        for q in clean_queries:
-            res = self.retrieve_text(q, top_k=max(top_k * 2, 2000))
-            event_results.append(res)
-
-        # Group subsequent events by video_id
-        event_by_vid: List[Dict[str, List[Dict[str, Any]]]] = []
-        for res in event_results[1:]:
-            by_vid: Dict[str, List[Dict[str, Any]]] = {}
-            for item in res:
-                vid = item.get("video_id", "")
-                by_vid.setdefault(vid, []).append(item)
-            event_by_vid.append(by_vid)
-
-        MAX_GAP_SECONDS = 60.0
-        boosted: List[Dict[str, Any]] = []
-
-        for item in event_results[0]:
-            item_copy = dict(item)
-            vid = item_copy.get("video_id", "")
-            current_time = float(item_copy.get("pts_time") or 0.0)
-            base_score = float(item_copy.get("score", 0.0))
-
-            total_boost = 0.0
-            matched_events = 1
-
-            for by_vid in event_by_vid:
-                if vid not in by_vid:
-                    break
-
-                best_sub_boost = 0.0
-                next_time = None
-                for target in by_vid[vid]:
-                    t2 = float(target.get("pts_time") or 0.0)
-                    gap = t2 - current_time
-                    if 0 < gap <= MAX_GAP_SECONDS:
-                        target_score = float(target.get("score", 0.0))
-                        boost = target_score * (MAX_GAP_SECONDS - gap) / MAX_GAP_SECONDS
-                        if boost > best_sub_boost:
-                            best_sub_boost = boost
-                            next_time = t2
-
-                if next_time is not None:
-                    matched_events += 1
-                    total_boost += best_sub_boost
-                    current_time = next_time
-                else:
-                    break
-
-            seq_ratio = matched_events / len(clean_queries)
-            item_copy["score"] = (base_score + total_boost) * seq_ratio / len(clean_queries)
-            boosted.append(item_copy)
-
-        boosted.sort(key=lambda x: -float(x.get("score", 0.0)))
-        if ocr_text.strip():
-            boosted = self.apply_ocr_boost(boosted, "", ocr_text)
-        return self.format_results(boosted, limit=top_k)
+        results = self.process_segment_query(clean_queries, top_k=top_k, ocr_text=ocr_text)
+        if results is None:
+            raise RuntimeError("Tìm nhiều hint cần index FAISS dạng flat với metadata xếp theo video và thời gian.")
+        return results
 
     def similarity_search_by_id(self, faiss_idx: int, top_k: int = 1000) -> List[Dict[str, Any]]:
         """Visual similarity search by reconstructing embedding from FAISS index."""
@@ -888,9 +710,7 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
             auto_asr = bool(data.get("auto_asr", False))
 
             support = resolve_support_inputs(service, format_support_query(queries), ocr_text, asr_text, auto_ocr, auto_asr)
-            segment_scoring = bool(data.get("segment_scoring", config.SEGMENT_SCORING))
-            results = service.process_multi_event_query(
-                queries, ocr_text=support["effective_ocr"], segment_scoring=segment_scoring)
+            results = service.process_multi_event_query(queries, ocr_text=support["effective_ocr"])
             results, asr_warning, asr_notice = apply_asr_with_mode(
                 service, results, support["effective_asr"], support["asr_mode"]
             )
@@ -1065,9 +885,9 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
                     elif image_queries:
                         results = service.mixed_search(image_queries[0], None)
                     elif len(text_queries) >= 2:
-                        results = service.process_temporal_query(text_queries[0], text_queries[1])
+                        results = service.process_multi_event_query(text_queries[:2])
                     elif text_queries:
-                        results = service.process_temporal_query(text_queries[0], "")
+                        results = service.process_multi_event_query(text_queries[:1])
                     else:
                         results = []
 
@@ -1077,7 +897,7 @@ def create_app(llm_model: Optional[str] = None, vlm_model: Optional[str] = None)
                 elif msg_type == "text_query":
                     f_q = data.get("firstQuery", "")
                     s_q = data.get("secondQuery", "")
-                    results = service.process_temporal_query(f_q, s_q)
+                    results = service.process_multi_event_query([f_q, s_q])
                     service.last_results = results
                     await websocket.send_json({"kq": results})
 

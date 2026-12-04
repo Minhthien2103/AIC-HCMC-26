@@ -94,13 +94,9 @@ RRF_RANK_CONSTANT = float(os.getenv("AIC_RRF_RANK_CONSTANT", "60"))
 TEMPORAL_NEIGHBOR_WINDOW = float(os.getenv("AIC_TEMPORAL_NEIGHBOR_WINDOW", "6.0"))
 TEMPORAL_NEIGHBOR_WEIGHT = float(os.getenv("AIC_TEMPORAL_NEIGHBOR_WEIGHT", "0.25"))
 TEMPORAL_NEIGHBOR_MAX_COUNT = int(os.getenv("AIC_TEMPORAL_NEIGHBOR_MAX_COUNT", "2"))
-TEMPORAL_LOCAL_VIDEO_BUDGET = int(os.getenv("AIC_TEMPORAL_LOCAL_VIDEO_BUDGET", "20"))
-TEMPORAL_LOCAL_FRAME_BUDGET = int(os.getenv("AIC_TEMPORAL_LOCAL_FRAME_BUDGET", "150"))
-TEMPORAL_LOCAL_R2_SCALE = float(os.getenv("AIC_TEMPORAL_LOCAL_R2_SCALE", "0.40"))
 
 # ── Segment scoring for several hints of one clip, and grouping of near-duplicate results ──
-# Defaults used when a request does not say; the UI checkboxes send both explicitly.
-SEGMENT_SCORING = os.getenv("AIC_SEGMENT_SCORING", "false").lower() == "true"
+# Default used when a request does not say; the UI checkbox sends it explicitly.
 GROUP_SEGMENTS = os.getenv("AIC_GROUP_SEGMENTS", "false").lower() == "true"
 SEGMENT_WINDOW_FORWARD = float(os.getenv("AIC_SEGMENT_WINDOW_FORWARD", "30"))  # seconds after hint 1
 SEGMENT_WINDOW_BACK = float(os.getenv("AIC_SEGMENT_WINDOW_BACK", "5"))

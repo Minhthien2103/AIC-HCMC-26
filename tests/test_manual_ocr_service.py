@@ -11,19 +11,20 @@ import numpy as np
 import polars as pl
 from src.online_pipeline.score_fusion import (
     normalized_score, unit_score, weighted_rrf, temporal_neighborhood_boost,
-    score_local_video_frames,
 )
+from src.online_pipeline.segment_search import event_scores, segment_totals, top_indices
 
 
 tree = ast.parse((Path(__file__).resolve().parents[1] / 'src/server.py').read_text(encoding='utf-8'))
 service_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'SearchService')
 namespace = {'config': SimpleNamespace(ENABLE_OCR_SEARCH=True, AUTO_OCR_EXTRACTION=False, OCR_BOOST_WEIGHT=0.35,
                                        OCR_MATCH_WINDOW=2.0, MIXED_IMAGE_WEIGHT=0.8, MIXED_TEXT_WEIGHT=0.2,
-                                       RRF_RANK_CONSTANT=60),
+                                       RRF_RANK_CONSTANT=60, SEGMENT_WINDOW_FORWARD=30.0,
+                                       SEGMENT_WINDOW_BACK=5.0, SEGMENT_LATER_WEIGHT=1.0),
              'np': np, 'pl': pl, 'logger': logging.getLogger(__name__), 'normalized_score': normalized_score,
              'unit_score': unit_score, 'weighted_rrf': weighted_rrf,
              'temporal_neighborhood_boost': temporal_neighborhood_boost,
-             'score_local_video_frames': score_local_video_frames}
+             'event_scores': event_scores, 'segment_totals': segment_totals, 'top_indices': top_indices}
 exec(compile('from __future__ import annotations\n' + ast.unparse(service_node), 'SearchService', 'exec'), namespace)
 
 
@@ -48,7 +49,13 @@ class ManualOCRTests(unittest.TestCase):
         self.service.text_search = OCR()
         self.service.encode_and_expand_query = lambda q: (q, [])
         self.service.retrieve_text = lambda *a, **kw: self.rows()
-        self.service.retriever = SimpleNamespace(search=lambda *a, **kw: self.rows())
+        frames = pl.DataFrame([dict(row, pts_time=float(i)) for i, row in enumerate(self.rows())]).drop('score', 'score_space')
+        self.service.retriever = SimpleNamespace(
+            search=lambda *a, **kw: self.rows(), meta_df=frames,
+            dense_view=lambda: (None, np.zeros(2, dtype=np.int64), np.array([0.0, 1.0], dtype=np.float32)),
+            dense_scores=lambda vectors: np.tile(np.array([0.6, 0.4], dtype=np.float32), (len(vectors), 1)))
+        self.service.encode_query_variants = lambda q: (np.zeros((1, 3), dtype=np.float32), [q])
+        self.service.query_preparations = {q: {'weights': [1.0]} for q in 'abc'}
         self.service.format_results = lambda rows, limit: rows[:limit]
 
     def rows(self):

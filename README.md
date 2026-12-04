@@ -246,7 +246,7 @@ conda activate aic26
 # HOẶC nếu dùng uv: aic26\Scripts\activate.bat
 
 # Chạy server (mặc định dùng SLM Qwen3-4B-Instruct-2507 và VLM Qwen2.5-VL-3B):
-z 
+python src/server.py --port 8006
 
 # Tùy chọn đổi SLM sang 3B:
 python src/server.py --port 8006 --llm 3b
@@ -307,7 +307,8 @@ AIC-HCMC-26/
 │   │   ├── query_encoder.py              # Mã hóa SigLIP Text/Image vector (1152-dim)
 │   │   ├── retrieval.py                  # Công cụ truy xuất FAISS & kết hợp metadata Polars
 │   │   ├── text_search.py                # Công cụ tìm kiếm OCR & trích xuất Regex cứng
-│   │   └── vlm_reranker.py               # Bộ chấm điểm thị giác sâu Top-20 (Qwen2-VL-7B), chỉ bật khi chạy với --vlm
+│   │   ├── vlm_reranker.py               # Bộ chấm điểm thị giác sâu Top-20 (Qwen2-VL-7B)
+│   │   └── temporal_search.py            # Xử lý chuỗi sự kiện thời gian
 │   ├── offline_pipeline/
 │   │   ├── metadata_loader.py            # Tạo file metadata.parquet từ CSV ban tổ chức
 │   │   └── build_index.py                # Xây dựng chỉ mục faiss_siglip.index
